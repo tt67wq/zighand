@@ -7,6 +7,7 @@ pub const http = @import("http.zig");
 pub const loop = @import("loop.zig");
 pub const agent = @import("agent.zig");
 pub const hooks = @import("hooks.zig");
+pub const compaction = @import("compaction.zig");
 
 test {
     _ = @import("session_contract_test.zig");
@@ -22,4 +23,7 @@ test {
 }
 test {
     _ = @import("hooks_contract_test.zig");
+}
+test {
+    _ = @import("compaction_contract_test.zig");
 }
