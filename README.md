@@ -37,10 +37,10 @@ export OPENAI_API_KEY=sk-...
 | --- | --- | --- |
 | `--home DIR` | 状态目录 home | `$ZIGHAND_HOME`，否则 `~/.zighand` |
 | `--session ID` | 会话 id | `s-<epoch 秒>` |
-| `--model NAME` | 发给 API 的模型名 | 必填（`--undo` 除外） |
-| `--api-base URL` | API base URL，如 `https://api.example.com/v1` | 必填（`--undo` 除外） |
-| `--api-key-env VAR` | 存 API key 的环境变量名 | `OPENAI_API_KEY` |
-| `--protocol NAME` | wire 协议：`chat` / `anthropic` / `responses` | `chat` |
+| `--model NAME` | 发给 API 的模型名 | config.json `model`；两者皆无则报用法（`--undo` 除外） |
+| `--api-base URL` | API base URL，如 `https://api.example.com/v1` | config.json `api_base`；同上 |
+| `--api-key-env VAR` | 存 API key 的环境变量名 | config.json `api_key_env`，否则 `OPENAI_API_KEY` |
+| `--protocol NAME` | wire 协议：`chat` / `anthropic` / `responses` | config.json `protocol`，否则 `chat` |
 | `--workdir DIR` | bash 的工作目录 | 进程 cwd |
 | `--task-file PATH` | 从文件读任务（上限 1 MiB），代替 argv 任务文本 | 无 |
 | `--max-turns N` | 轮次预算 | 1000 |
@@ -52,6 +52,27 @@ export OPENAI_API_KEY=sk-...
 | `--help` / `-h` | 用法 | |
 
 位置参数拼成任务文本；`--task-file` 优先于位置参数。已有会话非空时任务文本被忽略，直接续跑。
+
+### 默认连接（config.json）
+
+把常用连接写进 `<home>/config.json`，之后不用每次带旗标：
+
+```json
+{
+  "model": "deepseek-chat",
+  "api_base": "https://api.deepseek.com/v1",
+  "protocol": "chat",
+  "api_key_env": "DEEPSEEK_API_KEY"
+}
+```
+
+```sh
+export DEEPSEEK_API_KEY=sk-...
+./zig-out/bin/zighand --workdir ~/myproject "修复 fizzbuzz.py 的 bug"   # 四个字段全从 config 取
+./zig-out/bin/zighand --model other-model "..."                      # 旗标覆盖单个字段
+```
+
+每个字段独立解析：CLI 旗标 > config.json > 内置默认。四个键都是可选字符串，缺失、非字符串、空串都只让该字段回落；`protocol` 只认 `chat`/`anthropic`/`responses`，其它值视为未设。这些键由人维护，zighand 只读不写。`--model`/`--api-base` 在旗标与 config 都没有时打印用法并以非零码退出。
 
 ## 三协议
 
@@ -79,7 +100,7 @@ key 取自 `--api-key-env` 指定的环境变量；未设置或为空则不发�
 
 ## config.json（人侧配置）
 
-hooks、compaction 与目录信任决定（projects）只从 `<home>/config.json` 读取（默认 `~/.zighand/config.json`），绝不从仓库加载：仓库内容受模型/工具影响，不得配置执行策略。文件缺失、JSON 坏、类型不对都回落安全默认，不会让 turn 失败。注意与 `<home>/sessions/<id>/config.json` 区分：后者是框架写的会话边界记录（model/api_base/workdir/bash_timeout_s/project_instructions），不是配置入口。
+hooks、compaction、目录信任决定（projects）与默认连接（model/api_base/protocol/api_key_env）只从 `<home>/config.json` 读取（默认 `~/.zighand/config.json`），绝不从仓库加载：仓库内容受模型/工具影响，不得配置执行策略。文件缺失、JSON 坏、类型不对都回落安全默认，不会让 turn 失败。注意与 `<home>/sessions/<id>/config.json` 区分：后者是框架写的会话边界记录（model/api_base/workdir/bash_timeout_s/project_instructions），不是配置入口。
 
 ### hooks
 
