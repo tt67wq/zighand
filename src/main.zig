@@ -15,10 +15,10 @@ const usage_text =
     \\Options:
     \\  --home DIR        state home (default $ZIGHAND_HOME or ~/.zighand)
     \\  --session ID      session id (default: s-<epoch seconds>)
-    \\  --model NAME      model name sent to the API (required)
-    \\  --api-base URL    OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 (required)
-    \\  --api-key-env VAR env var holding the API key (default OPENAI_API_KEY)
-    \\  --protocol NAME   wire protocol: chat (default), anthropic, responses
+    \\  --model NAME      model name sent to the API (or config.json "model")
+    \\  --api-base URL    OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 (or config.json "api_base")
+    \\  --api-key-env VAR env var holding the API key (config.json "api_key_env", else OPENAI_API_KEY)
+    \\  --protocol NAME   wire protocol: chat (default), anthropic, responses (or config.json "protocol")
     \\  --workdir DIR     cwd for bash (default: process cwd)
     \\  --task-file PATH  read the task from a file instead of argv
     \\  --max-turns N     loop budget (default 1000)
@@ -29,6 +29,8 @@ const usage_text =
     \\  --undo            take back the last turn's workdir edits
     \\
     \\With no task text and an existing session, the run resumes it.
+    \\Connection defaults live in <home>/config.json: model, api_base, protocol,
+    \\api_key_env. CLI flags override them; nothing else is required to run.
     \\
 ;
 
@@ -46,8 +48,8 @@ pub fn main(init: std.process.Init) !void {
     var session_id: ?[]const u8 = null;
     var model: ?[]const u8 = null;
     var api_base: ?[]const u8 = null;
-    var api_key_env: []const u8 = "OPENAI_API_KEY";
-    var protocol: zighand.http.Protocol = .chat;
+    var api_key_env: ?[]const u8 = null;
+    var protocol: ?zighand.http.Protocol = null;
     var workdir: ?[]const u8 = null;
     var task_file: ?[]const u8 = null;
     var max_turns: u32 = 1000;
@@ -145,12 +147,17 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    const model_name = model orelse {
+    // Default connection: CLI flag > <home>/config.json > built-in default.
+    // config.json is human-managed; zighand never writes these keys.
+    var defaults = zighand.connection.load(io, alloc, home_dir);
+    defer zighand.connection.deinit(&defaults, alloc);
+
+    const model_name = model orelse defaults.model orelse {
         try err.writeAll(usage_text);
         try err.flush();
         return error.InvalidArguments;
     };
-    const base = api_base orelse {
+    const base = api_base orelse defaults.api_base orelse {
         try err.writeAll(usage_text);
         try err.flush();
         return error.InvalidArguments;
@@ -166,11 +173,11 @@ pub fn main(init: std.process.Init) !void {
     const cfg: agent_mod.Config = .{
         .model = model_name,
         .api_base = std.mem.trimEnd(u8, base, "/"),
-        .api_key_env = api_key_env,
+        .api_key_env = api_key_env orelse defaults.api_key_env orelse "OPENAI_API_KEY",
         .workdir = cwd,
         .bash_timeout_s = timeout_s,
         .max_turns = max_turns,
-        .protocol = protocol,
+        .protocol = protocol orelse defaults.protocol orelse .chat,
     };
 
     var ag = try agent_mod.Agent.start(io, alloc, home_dir, id, cfg, init.environ_map);

@@ -86,7 +86,9 @@ test "connection: partial config loads present fields only" {
     defer tmp.cleanup();
     const home = try tmpPath(&tmp, io, alloc);
     defer alloc.free(home);
-    try writeConfig(io, alloc, home, \\{"model":"only-model"});
+    try writeConfig(io, alloc, home,
+        \\{"model":"only-model"}
+    );
     var d = connection.load(io, alloc, home);
     defer connection.deinit(&d, alloc);
     try std.testing.expectEqualStrings("only-model", d.model.?);
