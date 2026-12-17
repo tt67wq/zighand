@@ -184,7 +184,7 @@ const SSE_TEXT =
     \\
     \\{"type":"response.output_text.delta","output_index":0,"delta":"Hel"}
     \\
-    \\{"type":"response.output_text.delta","output_index":0,"delta":"lo"}}
+    \\{"type":"response.output_text.delta","output_index":0,"delta":"lo"}
     \\
     \\{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}}
     \\
