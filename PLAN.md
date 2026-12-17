@@ -1,6 +1,6 @@
 # ZigHand：用 Zig 复刻 FreeHand 的方案
 
-> 修订 2（2026-12-17）：按 FreeHand 源码（microsoft/FreeHand @ f0e2395，本机 /Users/admin/Project/Python/FreeHand）核实后修正三处语义：
+> 修订 2（2026-12-17）：按 FreeHand 源码（microsoft/FreeHand @ f0e2395）核实后修正三处语义：
 > ① 请求轨迹移到会话树外；② 回滚只由 API 拒绝触发，本地解析失败不回滚；③ mid-turn 编辑保留本轮 tail。
 > 另修正 transcript.good 的实际路径与文件名。修订依据见各节「源码对照」。
 
@@ -17,7 +17,7 @@
 | FreeHand 模块 | Zig 版处置 | 理由 |
 | --- | --- | --- |
 | runtime/agent.py（2024 行） | **重写核心**，估 1200-1800 行 | 循环+transcript 采纳+重试+记账，哲学本体 |
-| runtime/providers.py（1952 行） | **先只做 OpenAI chat completions**，估 500-800 行 | 你的 magpie 代理就是这个协议；Chat 类本体 ~370 行；Anthropic/Responses 后补 |
+| runtime/providers.py（1952 行） | **先只做 OpenAI chat completions**，估 500-800 行 | 经 OpenAI 兼容网关即可接入；Chat 类本体 ~370 行；Anthropic/Responses 后补 |
 | runtime/compaction.py（261 行） | 重写，估 150-250 行 | 默认关，贴窗口才触发；语义照抄 |
 | runtime/calltrace.py | 重写精简版，估 150-250 行 | **请求轨迹，放会话树外**（见第二节）；审计与复盘的依据 |
 | session.py 装配+信任 | 重写装配部分，估 200-300 行 | 一次性定边界：不可信目录不加载指令/技能 |
@@ -85,7 +85,7 @@ fx 的 src/ui 不是独立库：render.zig 直接 import core/agent、core/hosts
 
 | 里程碑 | 内容 | 验收（真实驱动） |
 | --- | --- | --- |
-| M1 headless 循环 | 会话目录+装配+chat completions 流式+bash 执行+记账行；请求轨迹落树外 trace/<id>/ | 对 magpie 真模型跑"修一个小 bug"任务：模型自己读码、跑测试、收尾；journal+树外轨迹可完整复盘；会话树内 grep 不到请求原文 |
+| M1 headless 循环 | 会话目录+装配+chat completions 流式+bash 执行+记账行；请求轨迹落树外 trace/<id>/ | 对真实模型跑"修一个小 bug"任务：模型自己读码、跑测试、收尾；journal+树外轨迹可完整复盘；会话树内 grep 不到请求原文 |
 | M2 可编辑上下文 | sha 采纳+API 拒绝回滚+拒绝原因回填+mid-turn 保尾+中断合法化 | ① 任务中途手工 sed 删大输出→下一轮请求确实变短；② 故意改坏 JSON→沿用内存版+notes 出现加载失败说明（不回滚）；③ 构造 API 会拒绝的编辑（如孤立的 tool result）→恢复 last_good+对话里出现拒绝说明；④ 模型 mid-turn 改文件→本轮 tail 仍在、对话合法 |
 | M3 TUI | 借 fx 终端层+自写 transcript 视图+输入行 | 真 TTY 里跑同一任务；resize 不崩；Ctrl+C 中断后可续 |
 | M4 兜底完整 | 压缩兜底+快照撤销+pre_bash 钩子+图片 part | 贴窗口触发摘要且默认关验证；撤销回上一轮；钩子拦一条命令 |
@@ -94,7 +94,7 @@ fx 的 src/ui 不是独立库：render.zig 直接 import core/agent、core/hosts
 
 ## 五、风险与明确不做
 
-- **最大风险**：chat completions 流式 tool_call 增量拼接有各家兼容差异。magpie 转发层也有怪癖。先读 fx chat_completions_protocol.zig 踩坑记录再动手
+- **最大风险**：chat completions 流式 tool_call 增量拼接有各家兼容差异。自建转发层也可能有怪癖。先读 fx chat_completions_protocol.zig 踩坑记录再动手
 - 单 bash 无沙箱：命令以你的权限跑，哲学如此；pre_bash 钩子+容器外边界是 FreeHand 给的答案，照抄即可，不要加审批（加了就违背哲学）
 - 不做：多协议（M1 只 chat completions）、MCP 模型工具（FreeHand 硬规则禁止，MCP 走 bash CLI）、子 agent、计划模式、索引检索
 - fx 借码的许可证：Apache-2.0，复制需保留归属（fx 无 NOTICE 文件，参照其 THIRD_PARTY_NOTICES.md 做法）；FreeHand 是 MIT（Copyright Microsoft），翻译提示词与语义无碍
