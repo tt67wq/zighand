@@ -211,8 +211,12 @@ test "e2e tui task completes, resize survives, ctrl-c interrupts and session con
     try std.testing.expect(std.mem.indexOf(u8, banner, "enter sends") != null);
     try sendKeys(master, "do the first task\r");
 
-    // 2. First task completes (bash echo + final reply rendered).
-    const first = try readUntil(alloc, io, master, "first task done", 10000);
+    // 2. First task completes (bash echo + final reply rendered). Wait for the
+    // [done] STATUS line, not just the reply text: the reply is appended to the
+    // transcript before the run finishes, and snapshots widened the window
+    // between "reply visible" and "worker harvested". Typing the next task in
+    // that window hits submit&&st.running and the enter is silently dropped.
+    const first = try readUntil(alloc, io, master, "[done] turn", 10000);
     defer alloc.free(first);
     try std.testing.expect(std.mem.indexOf(u8, first, "first task done") != null);
     try std.testing.expect(std.mem.indexOf(u8, first, "tui-ok") != null);
@@ -237,15 +241,43 @@ test "e2e tui task completes, resize survives, ctrl-c interrupts and session con
     defer alloc.free(interrupted);
     try std.testing.expect(std.mem.indexOf(u8, interrupted, "[interrupted]") != null);
 
-    // 5. Session continues: third task completes after the interrupt.
+    // 5. Session continues: third task completes after the interrupt. Wait for
+    // the [interrupted] STATUS line (worker harvested), not just the tool-result
+    // text: submitting while st.running is still true drops the enter.
+    const idle_again = try readUntil(alloc, io, master, "[interrupted] turn", 10000);
+    defer alloc.free(idle_again);
     try sendKeys(master, "finish up\r");
-    const second = try readUntil(alloc, io, master, "second task done after interrupt", 10000);
+    // Wait for the third run's [done] STATUS line (worker harvested) before
+    // quitting: Ctrl+C at an empty prompt while st.running is still true only
+    // cancels, it does not exit, and child.wait would block forever.
+    const second = try readUntil(alloc, io, master, "[done] turn", 10000);
     defer alloc.free(second);
     try std.testing.expect(std.mem.indexOf(u8, second, "second task done after interrupt") != null);
 
     // 6. Quit with Ctrl+C at the empty prompt; process exits cleanly.
     try sendKeys(master, "\x03");
-    const term_result = try child.wait(io);
+    // Keep draining the PTY while the child tears down: on exit the GPA
+    // leak-check may print allocation stack traces to stderr (the PTY), and
+    // an unread master would block that writev forever, hanging child.wait.
+    var quit_buf: std.ArrayList(u8) = .empty;
+    defer quit_buf.deinit(alloc);
+    const term_result = blk: {
+        var waited: u32 = 0;
+        while (waited < 10000) : (waited += 20) {
+            var fds = [_]posix.pollfd{.{ .fd = master, .events = posix.POLL.IN, .revents = 0 }};
+            const ready = posix.poll(&fds, 20) catch 0;
+            if (ready > 0) {
+                var rbuf: [4096]u8 = undefined;
+                const n = posix.read(master, &rbuf) catch 0;
+                if (n == 0) break;
+                try quit_buf.appendSlice(alloc, rbuf[0..n]);
+            }
+            var status: c_int = 0;
+            const pid = posix.system.waitpid(child.id.?, &status, posix.W.NOHANG);
+            if (pid == child.id.?) break :blk std.process.Child.Term{ .exited = @intCast((status >> 8) & 0xff) };
+        }
+        break :blk try child.wait(io);
+    };
     child_alive = false;
     try std.testing.expectEqual(@as(u8, 0), term_result.exited);
     fut.await(io);
@@ -258,6 +290,19 @@ test "e2e tui task completes, resize survives, ctrl-c interrupts and session con
     try std.testing.expect(std.mem.indexOf(u8, transcript, "[interrupted by the user before this finished]") != null);
     try std.testing.expect(std.mem.indexOf(u8, transcript, "the user interrupted your previous turn") != null);
     try std.testing.expect(std.mem.indexOf(u8, transcript, "second task done after interrupt") != null);
+
+    // 8. M8 submit semantics: every typed task reached the model as a NEW user
+    // message. The request that produced the post-interrupt reply must carry
+    // "finish up" AFTER the first task's reply, and all three texts are in the
+    // transcript (seedTask would have silently dropped the later ones).
+    try std.testing.expect(script.requests.items.len >= 4);
+    const last_req = script.requests.items[script.requests.items.len - 1];
+    const finish_pos = std.mem.indexOf(u8, last_req, "finish up") orelse return error.TestUnexpectedResult;
+    const first_reply_pos = std.mem.indexOf(u8, last_req, "first task done") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(finish_pos > first_reply_pos);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "do the first task") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "do the second task") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "finish up") != null);
 
     const jp = try std.fs.path.join(alloc, &.{ home, "sessions", "tui1", "log", "journal.jsonl" });
     defer alloc.free(jp);
