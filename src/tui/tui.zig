@@ -55,7 +55,7 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
 
     var st = RunState{};
     var worker: ?Io.Future(void) = null;
-    var rendered_items: usize = 0;
+    var rendered_items: usize = std.math.maxInt(usize); // force the first paint
     var status_line: []const u8 = "";
     defer if (status_line.len > 0) alloc.free(status_line);
 
@@ -78,6 +78,7 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
         // ---- harvest worker completion -------------------------------------
         st.mutex.lockUncancelable(io);
         const finished = st.finished;
+        const running_now = st.running;
         const maybe_outcome = st.outcome;
         const maybe_err = st.err;
         st.finished = false;
@@ -103,10 +104,10 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
             rendered_items = 0; // force full repaint
         }
 
-        // ---- repaint when the transcript grew -------------------------------
+        // ---- repaint when the transcript grew or a run just finished --------
         const n_items = ag.items.items.len;
-        if (n_items != rendered_items or st.running) {
-            try repaint(out, alloc, ag, &ed, layout, status_line, st.running);
+        if (n_items != rendered_items or running_now or finished) {
+            try repaint(out, alloc, ag, &ed, layout, status_line, running_now);
             rendered_items = n_items;
         }
 
@@ -163,6 +164,7 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
                 const text = try ed.takeText();
                 defer alloc.free(text);
                 try ag.seedTask(text);
+                setStatus(&status_line, alloc, "", .{}); // fresh run: clear stale status
                 st.running = true;
                 worker = io.async(agentThread, .{ ag, &st });
             }
@@ -172,7 +174,7 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
             std.mem.copyForwards(u8, pending.items[0..leftover], pending.items[pos..]);
             pending.shrinkRetainingCapacity(leftover);
         }
-        if (need_repaint) {
+        if (need_repaint and !quit) {
             try repaint(out, alloc, ag, &ed, layout, status_line, st.running);
             rendered_items = ag.items.items.len;
         }
@@ -255,10 +257,12 @@ fn repaint(
     const move4 = try sequences.moveCursorSequence(&buf, layout.hint_row, 1);
     try out.writeAll(move4);
     try out.writeAll("\x1b[2m");
-    if (running) {
-        try out.writeAll("running... Ctrl+C interrupts");
-    } else if (status_line.len > 0) {
+    if (status_line.len > 0) {
+        // A status message (interrupting..., error, last outcome) takes priority
+        // over the generic running hint so feedback is visible immediately.
         try out.writeAll(status_line);
+    } else if (running) {
+        try out.writeAll("running... Ctrl+C interrupts");
     } else {
         try out.writeAll("enter sends | Ctrl+C/Ctrl+D quits");
     }

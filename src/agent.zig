@@ -175,10 +175,14 @@ pub const Agent = struct {
 
             try self.traceRequest(body_json);
             const reply = self.callWithRetries(body_json) catch |err| {
+                if (self.cancel_requested.load(.acquire)) return self.interrupted();
                 return .{ .status = .error_, .summary = try std.fmt.allocPrint(self.alloc, "model call failed: {s}", .{@errorName(err)}) };
             };
             switch (reply) {
-                .failed => |e| return .{ .status = .error_, .summary = try std.fmt.allocPrint(self.alloc, "model call failed: {s}", .{@errorName(e)}) },
+                .failed => |e| {
+                    if (self.cancel_requested.load(.acquire)) return self.interrupted();
+                    return .{ .status = .error_, .summary = try std.fmt.allocPrint(self.alloc, "model call failed: {s}", .{@errorName(e)}) };
+                },
                 .api_error => |e| {
                     defer self.alloc.free(e.body);
                     try self.traceResponse(false, e.status, e.body);

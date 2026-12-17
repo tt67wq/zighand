@@ -261,7 +261,10 @@ pub const Term = struct {
     pub fn deinit(self: *Term) void {
         self.leaveAltScreen();
         if (self.raw_enabled) {
-            std.posix.tcsetattr(self.stdin_fd, .FLUSH, self.original_termios) catch {};
+            // .NOW, not .FLUSH: TCSAFLUSH waits for pending tty output to
+            // drain, which blocks forever when nobody reads the master side
+            // (e.g. a PTY test harness that stopped draining before exit).
+            std.posix.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch {};
             self.raw_enabled = false;
         }
         if (self.signal_installed) {
