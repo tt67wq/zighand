@@ -158,6 +158,7 @@ pub const Agent = struct {
         if (self.snap_commit) |c| self.alloc.free(c);
         if (self.snaps) |*sn| sn.deinit(self.alloc);
         for (self.items.items) |*it| freeValue(self.alloc, it);
+        self.items.deinit();
         for (self.notes.items) |n| self.alloc.free(n);
         self.notes.deinit(self.alloc);
         self.alloc.free(self.id);

@@ -19,6 +19,14 @@ const Script = struct {
     /// file while its tool call runs.
     edit_before: ?usize = null,
     edit_payload: []const u8 = "",
+    /// Optional: rewrite transcript.json AFTER response N has been fully served
+    /// and its connection closed. The client cannot send request N+1 until it
+    /// has read response N to EOF, so this write deterministically precedes the
+    /// next turn's adoption read — no fiber race (T66pimk).
+    edit_after: ?usize = null,
+    /// Set by serveOne when the edit_after hook fired; serveAll performs the
+    /// write after serveOne returns (stream closed by its defer).
+    pending_edit: bool = false,
     /// Optional: serve this HTTP error body instead of responses[at] once.
     reject_at: ?usize = null,
     reject_body: []const u8 = "",
@@ -51,6 +59,14 @@ const Script = struct {
     fn serveAll(self: *Script) void {
         while (self.served < self.responses.len) {
             self.serveOne() catch return;
+            // The response is fully served and its connection closed here; the
+            // client's next adoption read cannot happen before this write.
+            if (self.pending_edit) {
+                self.pending_edit = false;
+                const tp = std.fs.path.join(self.alloc, &.{ self.session_root, "transcript.json" }) catch return;
+                defer self.alloc.free(tp);
+                Io.Dir.cwd().writeFile(self.io, .{ .sub_path = tp, .data = self.edit_payload }) catch return;
+            }
         }
     }
 
@@ -75,6 +91,9 @@ const Script = struct {
             const tp = try std.fs.path.join(self.alloc, &.{ self.session_root, "transcript.json" });
             defer self.alloc.free(tp);
             try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = tp, .data = self.edit_payload });
+        }
+        if (self.edit_after != null and self.edit_after.? == at) {
+            self.pending_edit = true;
         }
 
         if (self.reject_at != null and self.reject_at.? == at) {
@@ -279,44 +298,47 @@ test "e2e broken edit keeps in-memory transcript and notes the failure" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(home);
 
-    const r1 =
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\",\\\"description\\\":\\\"do work\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
-        "data: [DONE]\n\n";
+    // The model's own bash command corrupts transcript.json while its tool
+    // call runs: the true mid-turn window, deterministic like the mid-turn
+    // scenario (T66pimk — a server-fiber write races the adoption read).
+    // The mid-turn adoption keeps the in-memory transcript and notes the
+    // failure; the end-of-turn save overwrites the broken file (FreeHand
+    // semantic: no rollback, the next save writes the in-memory version).
+    const tp = try std.fs.path.join(alloc, &.{ home, "sessions", "broken", "transcript.json" });
+    defer alloc.free(tp);
+    const cmd = try std.fmt.allocPrint(alloc, "printf '%s' '{{broken json' > \"{s}\" && echo ok", .{tp});
+    defer alloc.free(cmd);
+    var args_obj: std.json.ObjectMap = .empty;
+    defer args_obj.deinit(alloc);
+    try args_obj.put(alloc, "command", .{ .string = cmd });
+    try args_obj.put(alloc, "description", .{ .string = "do work" });
+    const args_json = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = args_obj }, .{});
+    defer alloc.free(args_json);
+    const args_escaped = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .string = args_json }, .{});
+    defer alloc.free(args_escaped);
+    const r1 = try std.fmt.allocPrint(alloc,
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":{s}}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+            "data: [DONE]\n\n",
+        .{args_escaped});
+    defer alloc.free(r1);
     const r2 =
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo again\\\",\\\"description\\\":\\\"keep going\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
-        "data: [DONE]\n\n";
-    // The note from the broken edit is flushed before request 3.
-    const r3 =
         "data: {\"choices\":[{\"delta\":{\"content\":\"done despite broken file\"},\"finish_reason\":\"stop\"}]}\n\n" ++
         "data: [DONE]\n\n";
 
-    const Cfg = struct {
-        fn apply(s: *Script) void {
-            // Between-turns window: after turn 1's end-of-turn save, before
-            // request 2. Turn 2 adopts the broken file at its start and keeps
-            // the in-memory transcript; the pre-tool crash-consistency save
-            // later overwrites the broken file (FreeHand semantic: no rollback,
-            // the next save simply writes the in-memory version).
-            s.edit_before = 1;
-            s.edit_payload = "{broken json";
-        }
-    };
-    var res = try runScenario(alloc, io, home, "broken", home, &.{ r1, r2, r3 }, Cfg.apply);
+    var res = try runScenario(alloc, io, home, "broken", home, &.{ r1, r2 }, null);
     defer res.script.stop();
     defer res.ag.deinit();
     defer alloc.free(res.outcome.summary);
 
     try std.testing.expectEqual(agent_mod.Outcome.Status.done, res.outcome.status);
-    try std.testing.expectEqual(@as(usize, 3), res.script.requests.items.len);
+    try std.testing.expectEqual(@as(usize, 2), res.script.requests.items.len);
+    // Request 2 carries the in-memory transcript (original task + turn-1 tail)
+    // plus the load-failure note; the broken file was NOT rolled back by the
+    // harness (the end-of-turn save overwrote it with the in-memory version).
     const req2 = res.script.requests.items[1];
-    // Request 2 still carries the in-memory transcript (original task + turn-1 tail).
     try std.testing.expect(std.mem.indexOf(u8, req2, "do the task") != null);
     try std.testing.expect(std.mem.indexOf(u8, req2, "ok\\n[exit 0") != null);
-    // Request 3 explains the load failure; the broken file was NOT rolled back
-    // by the harness (the next save overwrites it with the in-memory version).
-    const req3 = res.script.requests.items[2];
-    try std.testing.expect(std.mem.indexOf(u8, req3, "could not be loaded") != null);
-    try std.testing.expect(std.mem.indexOf(u8, req3, "do the task") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req2, "could not be loaded") != null);
 }
 
 test "e2e API rejection of unverified edit restores last_good and retries" {
@@ -327,11 +349,27 @@ test "e2e API rejection of unverified edit restores last_good and retries" {
     const home = try tmp.dir.realPathFileAlloc(io, ".", alloc);
     defer alloc.free(home);
 
-    // Turn 1: a tool call keeps the loop alive. The orphan edit lands after
-    // request 1's body is read; turn 2 adopts it and the API rejects request 2.
-    const r1 =
-        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo step1\\\",\\\"description\\\":\\\"first step\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
-        "data: [DONE]\n\n";
+    // Turn 1: the model's own bash command writes an orphan tool item into
+    // transcript.json while its tool call runs (deterministic mid-turn window,
+    // T66pimk). The mid-turn adoption loads it (edited_pending, tail kept);
+    // the API rejects request 2, we revert to last_good and retry as request 3.
+    const tp = try std.fs.path.join(alloc, &.{ home, "sessions", "reject", "transcript.json" });
+    defer alloc.free(tp);
+    const cmd = try std.fmt.allocPrint(alloc, "printf '%s' '{{\"items\":[{{\"role\":\"tool\",\"tool_call_id\":\"orphan\",\"content\":\"no matching call\"}}]}}' > \"{s}\" && echo step1", .{tp});
+    defer alloc.free(cmd);
+    var args_obj: std.json.ObjectMap = .empty;
+    defer args_obj.deinit(alloc);
+    try args_obj.put(alloc, "command", .{ .string = cmd });
+    try args_obj.put(alloc, "description", .{ .string = "first step" });
+    const args_json = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = args_obj }, .{});
+    defer alloc.free(args_json);
+    const args_escaped = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .string = args_json }, .{});
+    defer alloc.free(args_escaped);
+    const r1 = try std.fmt.allocPrint(alloc,
+        "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{{\"name\":\"bash\",\"arguments\":{s}}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n" ++
+            "data: [DONE]\n\n",
+        .{args_escaped});
+    defer alloc.free(r1);
     // Request 3 succeeds after the revert.
     const r3 =
         "data: {\"choices\":[{\"delta\":{\"content\":\"recovered after revert\"},\"finish_reason\":\"stop\"}]}\n\n" ++
@@ -339,11 +377,6 @@ test "e2e API rejection of unverified edit restores last_good and retries" {
 
     const Cfg = struct {
         fn apply(s: *Script) void {
-            // Between-turns edit: lands after turn 1's end-of-turn save, before
-            // request 2. Turn 2 adopts it (edited_pending), the API rejects
-            // request 2, we revert to last_good and retry as request 3.
-            s.edit_before = 1;
-            s.edit_payload = "{\"items\":[{\"role\":\"tool\",\"tool_call_id\":\"orphan\",\"content\":\"no matching call\"}]}";
             s.reject_at = 1;
             s.reject_body = "{\"error\":{\"message\":\"messages[1].content: invalid tool history\",\"type\":\"invalid_request_error\"}}";
         }
