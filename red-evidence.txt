@@ -1,0 +1,27 @@
+test
++- run test
+   +- compile test debug native 1 errors
+src/session.zig:1:1: error: unable to load "session.zig": FileNotFound
+src/session_contract_test.zig:2:25: note: file imported here
+const session = @import("session.zig");
+                        ^~~~~~~~~~~~~
+error: 1 compilation errors
+failed command: /Users/admin/.asdf/installs/zig/0.17.1/bin/zig test -Odebug --dep zighand -Mroot=src/main.zig -Mzighand=src/root.zig --cache-dir .zig-cache --global-cache-dir /Users/admin/.cache/zig --build-root . --name test --zig-lib-dir /Users/admin/.asdf/installs/zig/0.17.1/lib/ --listen=-
+
+test
++- run test
+   +- compile test debug native 1 errors
+src/session.zig:1:1: error: unable to load "session.zig": FileNotFound
+src/session_contract_test.zig:2:25: note: file imported here
+const session = @import("session.zig");
+                        ^~~~~~~~~~~~~
+error: 1 compilation errors
+failed command: /Users/admin/.asdf/installs/zig/0.17.1/bin/zig test -Mroot=src/root.zig --cache-dir .zig-cache --global-cache-dir /Users/admin/.cache/zig --build-root . --name test --zig-lib-dir /Users/admin/.asdf/installs/zig/0.17.1/lib/ --listen=-
+
+Build Summary: 0/5 steps succeeded (2 failed)
+test transitive failure
++- run test transitive failure
+|  +- compile test debug native 1 errors
++- run test transitive failure
+   +- compile test debug native 1 errors
+
