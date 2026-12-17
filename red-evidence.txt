@@ -1,3 +1,6 @@
+T-3 red verification (zighand-http worktree, baseline 4b42a2f)
+$ zig build test   # exit code 1
+Note: loop.zig FileNotFound is the parallel T-4 task's red; this task owns only http.zig.
 test
 +- run test
    +- compile test debug native 2 errors
