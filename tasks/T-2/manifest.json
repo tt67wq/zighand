@@ -1,0 +1,46 @@
+{
+  "task_id": "T-2",
+  "type": "impl",
+  "status": "queued",
+  "depends_on": [],
+  "estimate": {
+    "effort": "medium",
+    "confidence": 0.7
+  },
+  "tdd": true,
+  "impl_worker": "zighand-pi2",
+  "review_worker": null,
+  "test_worker": null,
+  "impl_branch": "zighand-pi2",
+  "acceptance_cmd": "zig build test >/dev/null 2>&1",
+  "ownership": [
+    "src/provider.zig",
+    "src/bash.zig",
+    "src/provider_bash_contract_test.zig",
+    "src/root.zig",
+    "red-evidence.txt"
+  ],
+  "base_sha": "34195be3a38739b3197dd6bf09466936b6b07762",
+  "dep_blobs": {
+    "docs/m1-interface.md": "8a8b202f22c70b6c9ce5dd06251eda66e850daf6"
+  },
+  "created_ts": "2026-12-17T10:15:00Z",
+  "claim": {
+    "worker": null,
+    "role": null
+  },
+  "review_branch": null,
+  "test_branch": null,
+  "artifacts": {
+    "review_sha": null,
+    "test_report": null
+  },
+  "merge_state": "pending",
+  "merge_commit": null,
+  "merge_conflicts": [],
+  "judgments": {
+    "raw": {},
+    "model": null,
+    "source": null
+  }
+}
