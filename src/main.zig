@@ -155,12 +155,12 @@ pub fn main(init: std.process.Init) !void {
     const model_name = model orelse defaults.model orelse {
         try err.writeAll(usage_text);
         try err.flush();
-        return error.InvalidArguments;
+        std.process.exit(1);
     };
     const base = api_base orelse defaults.api_base orelse {
         try err.writeAll(usage_text);
         try err.flush();
-        return error.InvalidArguments;
+        std.process.exit(1);
     };
 
     const task: ?[]const u8 = if (task_file) |tf|
