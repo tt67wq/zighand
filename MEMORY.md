@@ -1,0 +1,3 @@
+- [2026-12-17] 规范: Zig 0.17.1 中 ** 是幂运算符，字节重复用 @as([N]u8, @splat(c)) — T-2
+- [2026-12-17] 选型: M1 模块边界=session.zig(会话/transcript) 与 provider.zig+bash.zig(SSE/执行)，接口契约 docs/m1-interface.md 单写者 — T-1/T-2
+- [2026-12-17] 踩坑: rex window new 的 -- 后命令逐 argv 传，env -u 整串变量会被当单个命令名(exit 127)，必须展开 — Phase1
