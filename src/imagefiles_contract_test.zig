@@ -92,8 +92,11 @@ test "localData: reads a PNG under workdir; rejects outside and non-image" {
     defer alloc.free(data);
     try std.testing.expectEqualStrings(png_bytes, data);
 
-    // file: URL with localhost netloc and percent-encoding
-    const data2 = try imagefiles.localData(io, alloc, "file://localhost/pic.png", home, home, imagefiles.MAX_BYTES);
+    // file: URL with localhost netloc; the path is absolute, so point it at
+    // the real tmp location (percent-encoded to exercise decoding).
+    const abs_url = try std.fmt.allocPrint(alloc, "file://localhost{s}/pic.png", .{home});
+    defer alloc.free(abs_url);
+    const data2 = try imagefiles.localData(io, alloc, abs_url, home, home, imagefiles.MAX_BYTES);
     defer alloc.free(data2);
     try std.testing.expectEqualStrings(png_bytes, data2);
 
@@ -212,9 +215,11 @@ test "outgoing: expands PREFIX refs to data URLs; bad snapshot degrades" {
 
     const ref = try imagefiles.store(io, alloc, home, png_bytes);
     defer alloc.free(ref);
-    const json = try std.fmt.allocPrint(alloc,
-        \\[{"role":"user","content":[{"type":"image_url","image_url":{"url":"{s}","detail":"high"}}]}]
-    , .{ref});
+    const json = try std.mem.concat(alloc, u8, &.{
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"",
+        ref,
+        "\",\"detail\":\"high\"}}]}]",
+    });
     defer alloc.free(json);
     var v = try items(alloc, json);
     defer freeValue(alloc, &v);

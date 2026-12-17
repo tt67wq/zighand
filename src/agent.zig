@@ -12,6 +12,7 @@ const zhhttp = @import("http.zig");
 const loop = @import("loop.zig");
 const hooks = @import("hooks.zig");
 const compaction = @import("compaction.zig");
+const imagefiles = @import("imagefiles.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -130,6 +131,8 @@ pub const Agent = struct {
         }
         self.saved_len = self.items.items.len;
         try self.refreshSha();
+        // Freeze local image references loaded from a resumed transcript.
+        try self.captureImages();
 
         // A crash mid-turn can leave calls without results; repair before sending.
         var items_view = self.itemsValue();
@@ -158,6 +161,25 @@ pub const Agent = struct {
         return .{ .array = self.items };
     }
 
+    /// Freeze local image references in user content arrays into
+    /// content-addressed snapshots (FreeHand imagefiles.capture). Runs after
+    /// seeding and after adopting edits; the transcript never stores base64.
+    fn captureImages(self: *Agent) !void {
+        var captured = try imagefiles.capture(self.io, self.alloc, self.itemsValue(), self.cfg.workdir, self.home, imagefiles.MAX_BYTES);
+        defer freeValue(self.alloc, &captured);
+        if (captured != .array) return;
+        // Only swap when something actually changed (compare serialized form).
+        const before_json = try std.json.Stringify.valueAlloc(self.alloc, self.itemsValue(), .{});
+        defer self.alloc.free(before_json);
+        const after_json = try std.json.Stringify.valueAlloc(self.alloc, captured, .{});
+        defer self.alloc.free(after_json);
+        if (std.mem.eql(u8, before_json, after_json)) return;
+        for (self.items.items) |*it| freeValue(self.alloc, it);
+        self.items.deinit();
+        self.items = captured.array;
+        captured = .null; // ownership moved; the defer must not free it
+    }
+
     /// Seed a fresh session with the task text as the first user message.
     pub fn seedTask(self: *Agent, task: []const u8) !void {
         if (self.items.items.len != 0) return;
@@ -166,6 +188,7 @@ pub const Agent = struct {
         try msg.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
         try msg.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, task) });
         try self.items.append(.{ .object = msg });
+        try self.captureImages();
         try self.save(true);
     }
 
@@ -184,7 +207,11 @@ pub const Agent = struct {
             if (!self.overflow_compacted) _ = try self.compactContext(false);
             self.turn += 1;
 
-            const body = try loop.requestBody(self.alloc, self.cfg.model, self.prompt, self.itemsValue());
+            // Expand frozen image refs to data URLs for this request only;
+            // the transcript keeps the compact PREFIX+digest references.
+            var expanded = try imagefiles.outgoing(self.io, self.alloc, self.itemsValue(), self.home);
+            defer freeValue(self.alloc, &expanded);
+            const body = try loop.requestBody(self.alloc, self.cfg.model, self.prompt, expanded);
             defer {
                 var b = body;
                 freeValue(self.alloc, &b);
@@ -422,6 +449,7 @@ pub const Agent = struct {
                 for (self.items.items) |*it| freeValue(self.alloc, it);
                 self.items.deinit();
                 self.items = merged.array;
+                try self.captureImages();
                 self.edited_pending = true;
                 try self.refreshSha();
                 const tail = self.items.items.len -| edited.array.items.len;
