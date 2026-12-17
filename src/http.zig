@@ -13,12 +13,17 @@
 //! freeReply. ApiError.body belongs to alloc; the caller frees it.
 const std = @import("std");
 const provider = @import("provider.zig");
+const anthropic = @import("anthropic.zig");
+const responses = @import("responses.zig");
 
 const Allocator = std.mem.Allocator;
+
+pub const Protocol = enum { chat, anthropic, responses };
 
 pub const Options = struct {
     api_base: []const u8,
     api_key: ?[]const u8 = null,
+    protocol: Protocol = .chat,
 };
 
 pub const Usage = struct {
@@ -68,7 +73,12 @@ pub fn call(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8) 
 
 fn callInner(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8) CallError!Result {
     const base = std.mem.trimEnd(u8, opts.api_base, "/");
-    const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{base});
+    const endpoint: []const u8 = switch (opts.protocol) {
+        .chat => "/chat/completions",
+        .anthropic => "/messages",
+        .responses => "/responses",
+    };
+    const url = try std.fmt.allocPrint(alloc, "{s}{s}", .{ base, endpoint });
     defer alloc.free(url);
     const uri = std.Uri.parse(url) catch return error.ConnectionFailed;
 
@@ -76,20 +86,33 @@ fn callInner(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8)
     var auth_heap: ?[]u8 = null;
     defer if (auth_heap) |h| alloc.free(h);
     var headers: std.http.Client.Request.Headers = .{};
+    var extra: [3]std.http.Header = undefined;
+    var extra_len: usize = 1;
+    extra[0] = .{ .name = "content-type", .value = "application/json" };
     if (opts.api_key) |key| {
-        const value = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{key}) catch b: {
-            const h = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
-            auth_heap = h;
-            break :b h;
-        };
-        headers.authorization = .{ .override = value };
+        switch (opts.protocol) {
+            .anthropic => {
+                // x-api-key carries the raw key; anthropic-version is required.
+                extra[1] = .{ .name = "x-api-key", .value = key };
+                extra[2] = .{ .name = "anthropic-version", .value = "2023-06-01" };
+                extra_len = 3;
+            },
+            .chat, .responses => {
+                const value = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{key}) catch b: {
+                    const h = try std.fmt.allocPrint(alloc, "Bearer {s}", .{key});
+                    auth_heap = h;
+                    break :b h;
+                };
+                headers.authorization = .{ .override = value };
+            },
+        }
     }
 
     var client: std.http.Client = .{ .allocator = alloc, .io = io };
     defer client.deinit();
     var req = client.request(.POST, uri, .{
         .headers = headers,
-        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+        .extra_headers = extra[0..extra_len],
         .keep_alive = false,
     }) catch return error.ConnectionFailed;
     defer req.deinit();
@@ -122,20 +145,94 @@ fn callInner(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8)
     }
 
     if (is_sse) {
-        return readStream(alloc, reader);
+        return readStream(alloc, reader, opts.protocol);
     }
     const body = reader.allocRemaining(alloc, .unlimited) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ConnectionFailed,
     };
     defer alloc.free(body);
-    return assembleJson(alloc, body);
+    return assembleJson(alloc, body, opts.protocol);
 }
 
 /// SSE framing: blank line ends an event, `data:` lines join with \n,
 /// event:/id:/comment lines are ignored. Each data payload goes through the
-/// error check, then usage extraction, then provider.Reducer.accept.
-fn readStream(alloc: Allocator, reader: *std.Io.Reader) CallError!Result {
+/// protocol's reducer; chat also extracts usage separately.
+fn readStream(alloc: Allocator, reader: *std.Io.Reader, protocol: Protocol) CallError!Result {
+    switch (protocol) {
+        .chat => return readChatStream(alloc, reader),
+        .anthropic => return readProtocolStream(alloc, reader, anthropic.Reducer),
+        .responses => return readProtocolStream(alloc, reader, responses.Reducer),
+    }
+}
+
+/// Generic framed-event loop shared by the anthropic/responses reducers: both
+/// expose init/deinit/accept/stopped/finish with the same shapes. A payload
+/// carrying a top-level "error" (or type error/response.failed) is an api_error;
+/// a stream that ends without the reducer's completion marker is interrupted.
+fn readProtocolStream(alloc: Allocator, reader: *std.Io.Reader, comptime R: type) CallError!Result {
+    var reducer = R.init(alloc);
+    defer reducer.deinit();
+
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(alloc);
+
+    while (true) {
+        const raw = reader.takeDelimiter('\n') catch |err| switch (err) {
+            error.StreamTooLong => return error.InvalidResponse,
+            error.ReadFailed => return error.ConnectionFailed,
+        };
+        const line: ?[]const u8 = if (raw) |l| std.mem.trimEnd(u8, try alloc.dupe(u8, l), "\r") else null;
+        defer if (line) |l| alloc.free(l);
+        if (line == null or line.?.len == 0) {
+            if (data.items.len != 0) {
+                const payload = try data.toOwnedSlice(alloc);
+                defer alloc.free(payload);
+                if (try protocolPayloadError(alloc, payload)) |body| {
+                    return .{ .api_error = .{ .status = 200, .body = body } };
+                }
+                reducer.accept(payload) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidResponse,
+                };
+            }
+            if (line == null) break;
+            continue;
+        }
+        const l = line.?;
+        if (l[0] == ':') continue;
+        if (std.mem.startsWith(u8, l, "data:")) {
+            var value = l["data:".len..];
+            if (value.len > 0 and value[0] == ' ') value = value[1..];
+            if (data.items.len != 0) try data.append(alloc, '\n');
+            try data.appendSlice(alloc, value);
+        }
+    }
+
+    if (!reducer.stopped()) return error.StreamInterrupted;
+    const reply = reducer.finish() catch return error.OutOfMemory;
+    return .{ .ok = reply };
+}
+
+/// Top-level error object, or type error / response.failed: an api_error body.
+fn protocolPayloadError(alloc: Allocator, payload: []const u8) CallError!?[]const u8 {
+    const trimmed = std.mem.trim(u8, payload, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "[DONE]")) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    if (parsed.value.object.get("error")) |e| {
+        if (e != .null) return try alloc.dupe(u8, payload);
+    }
+    if (parsed.value.object.get("type")) |t| {
+        if (t == .string and (std.mem.eql(u8, t.string, "error") or std.mem.eql(u8, t.string, "response.failed"))) {
+            return try alloc.dupe(u8, payload);
+        }
+    }
+    return null;
+}
+
+fn readChatStream(alloc: Allocator, reader: *std.Io.Reader) CallError!Result {
     var reducer = provider.Reducer.init(alloc);
     defer reducer.deinit();
     var usage: Usage = .{};
@@ -253,7 +350,24 @@ fn jsonU64(obj: std.json.ObjectMap, key: []const u8) u64 {
 }
 
 /// Server ignored stream:true and answered a single JSON object.
-fn assembleJson(alloc: Allocator, body: []const u8) CallError!Result {
+fn assembleJson(alloc: Allocator, body: []const u8, protocol: Protocol) CallError!Result {
+    switch (protocol) {
+        .anthropic => {
+            const reply = anthropic.assembleJson(alloc, body) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+            return .{ .ok = reply };
+        },
+        .responses => {
+            const reply = responses.assembleJson(alloc, body) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidResponse,
+            };
+            return .{ .ok = reply };
+        },
+        .chat => {},
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidResponse,

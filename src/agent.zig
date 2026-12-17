@@ -14,6 +14,8 @@ const hooks = @import("hooks.zig");
 const compaction = @import("compaction.zig");
 const imagefiles = @import("imagefiles.zig");
 const snapshots = @import("snapshots.zig");
+const anthropic = @import("anthropic.zig");
+const responses = @import("responses.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +29,8 @@ pub const Config = struct {
     max_turns: u32 = 1000,
     /// Model context window for the compaction threshold; null = fixed only.
     context_window: ?u64 = null,
+    /// Wire protocol; the transcript stays chat-shaped regardless.
+    protocol: zhhttp.Protocol = .chat,
 };
 
 pub const Outcome = struct {
@@ -253,7 +257,11 @@ pub const Agent = struct {
             // the transcript keeps the compact PREFIX+digest references.
             var expanded = try imagefiles.outgoing(self.io, self.alloc, self.itemsValue(), self.home);
             defer freeValue(self.alloc, &expanded);
-            const body = try loop.requestBody(self.alloc, self.cfg.model, self.prompt, expanded);
+            const body = switch (self.cfg.protocol) {
+                .chat => try loop.requestBody(self.alloc, self.cfg.model, self.prompt, expanded),
+                .anthropic => try anthropic.requestBody(self.alloc, self.cfg.model, self.prompt, expanded),
+                .responses => try responses.requestBody(self.alloc, self.cfg.model, self.prompt, expanded),
+            };
             defer {
                 var b = body;
                 freeValue(self.alloc, &b);
@@ -356,7 +364,7 @@ pub const Agent = struct {
         var attempt: u32 = 0;
         const limit: u32 = 4;
         while (true) {
-            const r = zhhttp.call(self.io, self.alloc, .{ .api_base = self.cfg.api_base, .api_key = self.api_key }, body_json);
+            const r = zhhttp.call(self.io, self.alloc, .{ .api_base = self.cfg.api_base, .api_key = self.api_key, .protocol = self.cfg.protocol }, body_json);
             switch (r) {
                 .ok => return r,
                 .api_error => |e| {

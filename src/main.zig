@@ -18,6 +18,7 @@ const usage_text =
     \\  --model NAME      model name sent to the API (required)
     \\  --api-base URL    OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 (required)
     \\  --api-key-env VAR env var holding the API key (default OPENAI_API_KEY)
+    \\  --protocol NAME   wire protocol: chat (default), anthropic, responses
     \\  --workdir DIR     cwd for bash (default: process cwd)
     \\  --task-file PATH  read the task from a file instead of argv
     \\  --max-turns N     loop budget (default 1000)
@@ -43,6 +44,7 @@ pub fn main(init: std.process.Init) !void {
     var model: ?[]const u8 = null;
     var api_base: ?[]const u8 = null;
     var api_key_env: []const u8 = "OPENAI_API_KEY";
+    var protocol: zighand.http.Protocol = .chat;
     var workdir: ?[]const u8 = null;
     var task_file: ?[]const u8 = null;
     var max_turns: u32 = 1000;
@@ -79,6 +81,13 @@ pub fn main(init: std.process.Init) !void {
             api_base = try next(args, &i, a, err);
         } else if (std.mem.eql(u8, a, "--api-key-env")) {
             api_key_env = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--protocol")) {
+            const p = try next(args, &i, a, err);
+            protocol = std.meta.stringToEnum(zighand.http.Protocol, p) orelse {
+                try err.print("unknown protocol {s}; choose chat, anthropic or responses\n", .{p});
+                try err.flush();
+                return error.InvalidArguments;
+            };
         } else if (std.mem.eql(u8, a, "--workdir")) {
             workdir = try next(args, &i, a, err);
         } else if (std.mem.eql(u8, a, "--task-file")) {
@@ -142,6 +151,7 @@ pub fn main(init: std.process.Init) !void {
         .workdir = cwd,
         .bash_timeout_s = timeout_s,
         .max_turns = max_turns,
+        .protocol = protocol,
     };
 
     var ag = try agent_mod.Agent.start(io, alloc, home_dir, id, cfg, init.environ_map);
