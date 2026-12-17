@@ -19,3 +19,6 @@ test {
 test {
     _ = @import("loop_contract_test.zig");
 }
+test {
+    _ = @import("hooks_contract_test.zig");
+}
