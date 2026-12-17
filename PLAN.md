@@ -122,3 +122,16 @@ fx 的 src/ui 不是独立库：render.zig 直接 import core/agent、core/hosts
 | ⑤ 中断合法化 | e2e_interrupt 两场景（789728d 红 → 15c2876 绿）：SIGINT mid-bash 补 interrupted 结果+note+journal interrupt 且可续跑；SIGKILL mid-bash 由重启 pairCalls 修复 |
 
 实现要点：cancel_requested 原子旗标（SIGINT handler 只翻旗标，async-signal-safe）；bash.runCancelable 50ms 切片轮询、killGroup 一次、cancelled 时 partial output 不给模型；runTool 前 save(false) 落盘 assistant 项供崩溃修复。e2e 夹具钩子 edit_before=N 在响应 N 前写文件（落在 turn N 末 save 之后的 between-turns 窗口），避免与 pre-tool save 竞争。
+
+### M3 TUI — 完成（2026-12-17）
+
+| 验收项 | 证据 |
+| --- | --- |
+| 真 TTY 里跑同一任务 | tests/e2e_tui.zig（a812149）：openpty 驱动真实 zighand --tui，脚本 SSE 服务器供 bash echo + 收尾回复，transcript 渲染 tui-ok 与 first task done |
+| resize 不崩 | TIOCSWINSZ 24x80→30x100 + SIGWINCH，重绘寻址到第 30 行（hint 行），证明重新布局；输入行继续可用 |
+| Ctrl+C 中断后可续 | sleep 30 在途时发 \x03（raw 模式 ISIG off，作为按键）：[interrupted] 渲染、journal interrupt、transcript 带 FreeHand 中断语义；随后 finish up 任务正常完成 |
+| 干净退出 | 空 prompt Ctrl+C → 进程 exit 0，child.wait 返回 |
+
+实现要点：vendor fx 纯层（display_width/text_utils/vt_engine/sequences 等，单测 dw31/tu76/vt200/seq8 绿，9ece48a）；term/input 两子 channel 契约先行（b96eebc/0657a33，零偏离）；view.zig transcript 视图（ee85255）；主循环 agent 跑 io.async worker、50ms poll stdin、bracketed paste 内联（8f076b0）。
+
+关键修复（a812149）：① Term.deinit 恢复 termios 用 .NOW 而非 .FLUSH——TCSAFLUSH 等待 tty 输出排空，PTY master 停止读取时永久阻塞（sample(1) 定位主线程卡在 tcsetattr ioctl）；② agent callWithRetries catch/.failed 路径检查 cancel_requested 返回 interrupted()，API 失败时 Ctrl+C 不再被 error_ 吞掉；③ 首绘强制（rendered_items=maxInt）、status 优先于 running hint、新任务清 stale status、quit 后跳过 repaint。全量 zig build test 绿。
