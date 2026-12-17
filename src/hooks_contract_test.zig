@@ -110,7 +110,7 @@ test "runEvent: blocking hook exit 1 returns stderr reason; command sees event J
     , .{seen});
     defer alloc.free(cfg);
     try writeConfig(io, home, cfg);
-    const r = try hooks.runEvent(io, alloc, home, "pre_bash", "\"command\":\"rm -rf /\"", home, true);
+    const r = try hooks.runEvent(io, alloc, home, "pre_bash", "{\"command\":\"rm -rf /\"}", home, true);
     defer if (r) |s| alloc.free(s);
     try std.testing.expect(r != null);
     try std.testing.expectEqualStrings("refused", r.?);

@@ -10,6 +10,7 @@ const provider = @import("provider.zig");
 const bash = @import("bash.zig");
 const zhhttp = @import("http.zig");
 const loop = @import("loop.zig");
+const hooks = @import("hooks.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +38,10 @@ pub const Agent = struct {
     cfg: Config,
     s: session.Session,
     prompt: []const u8,
+    /// <home>: human-side config.json (hooks) lives here; never the repository.
+    home: []const u8,
+    /// Session id, passed to hook events as "session".
+    id: []const u8,
     api_key: ?[]const u8,
 
     items: std.json.Array,
@@ -93,6 +98,8 @@ pub const Agent = struct {
             .api_key = if (api_key) |k| if (k.len > 0) k else null else null,
             .items = std.json.Array.init(alloc),
             .t0 = Io.Clock.real.now(io),
+            .home = home,
+            .id = try alloc.dupe(u8, id),
         };
         errdefer self.items.deinit();
 
@@ -133,6 +140,7 @@ pub const Agent = struct {
         self.items.deinit();
         for (self.notes.items) |n| self.alloc.free(n);
         self.notes.deinit(self.alloc);
+        self.alloc.free(self.id);
         self.alloc.free(self.prompt);
         self.s.deinit(self.alloc);
         self.* = undefined;
@@ -328,6 +336,15 @@ pub const Agent = struct {
             }
         }
 
+        // Human-side pre_bash hook: a non-zero exit blocks the command and its
+        // reason goes back to the model (FreeHand agent.py tool_bash).
+        const pre_payload = try std.fmt.allocPrint(self.alloc, "{{\"session\":{f},\"cwd\":{f},\"command\":{f}}}", .{ std.json.fmt(self.id, .{}), std.json.fmt(self.cfg.workdir, .{}), std.json.fmt(command, .{}) });
+        defer self.alloc.free(pre_payload);
+        if (try hooks.runEvent(self.io, self.alloc, self.home, "pre_bash", pre_payload, self.cfg.workdir, true)) |reason| {
+            defer self.alloc.free(reason);
+            return std.fmt.allocPrint(self.alloc, "bash: blocked by hook: {s}", .{reason});
+        }
+
         try self.journal("tool_call", "{{\"tool\":\"bash\",\"turn\":{d}}}", .{self.turn});
         const out_name = try std.fmt.allocPrint(self.alloc, "t{d:0>3}_c{d}.txt", .{ self.turn, k });
         defer self.alloc.free(out_name);
@@ -347,6 +364,11 @@ pub const Agent = struct {
         // loop's next checkpoint tidies the open call with the interrupted text.
         if (res.cancelled) return self.alloc.dupe(u8, "[interrupted by the user before this finished]");
         const dur_s = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t1.nanoseconds)) / std.time.ns_per_s;
+
+        // Observational post_bash hook: failures never fail the turn.
+        const post_payload = try std.fmt.allocPrint(self.alloc, "{{\"session\":{f},\"cwd\":{f},\"command\":{f},\"exit_code\":{d},\"duration_s\":{d:.3}}}", .{ std.json.fmt(self.id, .{}), std.json.fmt(self.cfg.workdir, .{}), std.json.fmt(command, .{}), res.exit_code, dur_s });
+        defer self.alloc.free(post_payload);
+        if (try hooks.runEvent(self.io, self.alloc, self.home, "post_bash", post_payload, self.cfg.workdir, false)) |reason| self.alloc.free(reason);
 
         // Full output goes to log/tool-outputs/ with the command line on top.
         const full = try std.fmt.allocPrint(self.alloc, "$ {s}\n{s}", .{ command, res.output });

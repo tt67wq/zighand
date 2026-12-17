@@ -6,6 +6,7 @@ pub const bash = @import("bash.zig");
 pub const http = @import("http.zig");
 pub const loop = @import("loop.zig");
 pub const agent = @import("agent.zig");
+pub const hooks = @import("hooks.zig");
 
 test {
     _ = @import("session_contract_test.zig");
