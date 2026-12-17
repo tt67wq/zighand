@@ -628,33 +628,10 @@ pub const Agent = struct {
     /// One tool-less summary request sharing transport, retries and accounting.
     /// Returns the trimmed summary text, or null on any failure.
     fn summaryRequest(self: *Agent, summary_prompt: []const u8) !?[]const u8 {
-        var msgs = std.json.Array.init(self.alloc);
-        defer {
-            for (msgs.items) |*it| freeValue(self.alloc, it);
-            msgs.deinit();
-        }
-        var sys: std.json.ObjectMap = .empty;
-        errdefer sys.deinit(self.alloc);
-        try sys.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "system") });
-        try sys.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, compaction.SYSTEM) });
-        try msgs.append(.{ .object = sys });
-        var usr: std.json.ObjectMap = .empty;
-        errdefer usr.deinit(self.alloc);
-        try usr.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
-        try usr.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, summary_prompt) });
-        try msgs.append(.{ .object = usr });
+        var body = try loop.summaryRequestBody(self.alloc, self.cfg.model, summary_prompt);
+        defer freeValue(self.alloc, &body);
 
-        var body: std.json.ObjectMap = .empty;
-        defer body.deinit(self.alloc);
-        try body.put(self.alloc, try self.alloc.dupe(u8, "model"), .{ .string = try self.alloc.dupe(u8, self.cfg.model) });
-        try body.put(self.alloc, try self.alloc.dupe(u8, "messages"), .{ .array = msgs });
-        try body.put(self.alloc, try self.alloc.dupe(u8, "stream"), .{ .bool = true });
-        var opts: std.json.ObjectMap = .empty;
-        errdefer opts.deinit(self.alloc);
-        try opts.put(self.alloc, try self.alloc.dupe(u8, "include_usage"), .{ .bool = true });
-        try body.put(self.alloc, try self.alloc.dupe(u8, "stream_options"), .{ .object = opts });
-
-        const body_json = try std.json.Stringify.valueAlloc(self.alloc, std.json.Value{ .object = body }, .{});
+        const body_json = try std.json.Stringify.valueAlloc(self.alloc, body, .{});
         defer self.alloc.free(body_json);
         try self.traceRequest(body_json);
         const reply = self.callWithRetries(body_json) catch return null;

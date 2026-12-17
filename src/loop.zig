@@ -11,6 +11,7 @@
 //! freeValue does exactly that).
 const std = @import("std");
 const provider = @import("provider.zig");
+const compaction = @import("compaction.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -224,6 +225,36 @@ pub fn requestBody(alloc: Allocator, model: []const u8, prompt: []const u8, item
     try putStr(alloc, &body, "model", model);
     try body.put(alloc, try alloc.dupe(u8, "messages"), try buildMessages(alloc, prompt, items));
     try body.put(alloc, try alloc.dupe(u8, "tools"), try toolSpecs(alloc));
+    try body.put(alloc, try alloc.dupe(u8, "stream"), .{ .bool = true });
+    var opts: ObjectMap = .empty;
+    errdefer deinitObject(alloc, &opts);
+    try opts.put(alloc, try alloc.dupe(u8, "include_usage"), .{ .bool = true });
+    try body.put(alloc, try alloc.dupe(u8, "stream_options"), .{ .object = opts });
+    return .{ .object = body };
+}
+
+/// Tool-less summary request body (compaction). Same ownership rules as
+/// requestBody: every key/string/nested container is independently allocated;
+/// the caller frees recursively with freeValue.
+pub fn summaryRequestBody(alloc: Allocator, model: []const u8, summary_prompt: []const u8) !Value {
+    var body: ObjectMap = .empty;
+    errdefer deinitObject(alloc, &body);
+    try putStr(alloc, &body, "model", model);
+
+    var msgs = Array.init(alloc);
+    errdefer deinitArray(alloc, &msgs);
+    var sys: ObjectMap = .empty;
+    errdefer deinitObject(alloc, &sys);
+    try putStr(alloc, &sys, "role", "system");
+    try putStr(alloc, &sys, "content", compaction.SYSTEM);
+    try msgs.append(.{ .object = sys });
+    var usr: ObjectMap = .empty;
+    errdefer deinitObject(alloc, &usr);
+    try putStr(alloc, &usr, "role", "user");
+    try putStr(alloc, &usr, "content", summary_prompt);
+    try msgs.append(.{ .object = usr });
+    try body.put(alloc, try alloc.dupe(u8, "messages"), .{ .array = msgs });
+
     try body.put(alloc, try alloc.dupe(u8, "stream"), .{ .bool = true });
     var opts: ObjectMap = .empty;
     errdefer deinitObject(alloc, &opts);
