@@ -105,7 +105,8 @@ test "bash timeout kills the whole process group" {
 
 test "truncateMiddle keeps head and tail with pointer to full output" {
     const alloc = std.testing.allocator;
-    const text = "HEAD" ++ ("x"**200) ++ "TAIL";
+    // Zig 0.17.1: `**` is the power operator, so the 200-byte repeat is spelled with @splat.
+    const text = "HEAD" ++ @as([200]u8, @splat('x')) ++ "TAIL";
     const out = try bash.truncateMiddle(alloc, text, 100, "/tmp/full.log");
     defer alloc.free(out);
     try std.testing.expect(out.len < text.len);
