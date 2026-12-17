@@ -11,6 +11,7 @@ pub const compaction = @import("compaction.zig");
 pub const imagefiles = @import("imagefiles.zig");
 pub const snapshots = @import("snapshots.zig");
 pub const context = @import("context.zig");
+pub const connection = @import("connection.zig");
 
 test {
     _ = @import("session_contract_test.zig");
@@ -38,4 +39,7 @@ test {
 }
 test {
     _ = @import("context_contract_test.zig");
+}
+test {
+    _ = @import("connection_contract_test.zig");
 }
