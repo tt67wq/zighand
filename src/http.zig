@@ -97,9 +97,21 @@ fn callInner(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8)
     var response = req.receiveHead(&.{}) catch return error.ConnectionFailed;
 
     const status: u16 = @intFromEnum(response.head.status);
-    const content_type = response.head.content_type orelse "";
+    // content_type points into the head buffer; copy before readerDecompressing
+    // invalidates those strings.
+    const is_sse = std.mem.startsWith(u8, response.head.content_type orelse "", "text/event-stream");
     var transfer_buf: [16384]u8 = undefined;
-    const reader = response.reader(&transfer_buf);
+    // std.http.Client advertises gzip/deflate/zstd by default; real gateways
+    // compress SSE streams, so read through the decompressing reader.
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try alloc.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try alloc.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return error.InvalidResponse,
+    };
+    defer if (decompress_buffer.len > 0) alloc.free(decompress_buffer);
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buf, &decompress, decompress_buffer);
 
     if (status != 200) {
         const body = reader.allocRemaining(alloc, .unlimited) catch |err| switch (err) {
@@ -109,7 +121,7 @@ fn callInner(io: std.Io, alloc: Allocator, opts: Options, body_json: []const u8)
         return .{ .api_error = .{ .status = status, .body = body } };
     }
 
-    if (std.mem.startsWith(u8, content_type, "text/event-stream")) {
+    if (is_sse) {
         return readStream(alloc, reader);
     }
     const body = reader.allocRemaining(alloc, .unlimited) catch |err| switch (err) {
