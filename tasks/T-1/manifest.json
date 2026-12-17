@@ -38,8 +38,11 @@
   "merge_commit": null,
   "merge_conflicts": [],
   "judgments": {
-    "raw": {},
-    "model": null,
-    "source": null
+    "raw": {
+      "parallelizable": "safe@0.48",
+      "estimate": "medium"
+    },
+    "model": "jev-1.14.0",
+    "source": "sheet"
   }
 }

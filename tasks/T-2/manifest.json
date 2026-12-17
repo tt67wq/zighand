@@ -2,10 +2,12 @@
   "task_id": "T-2",
   "type": "impl",
   "status": "queued",
-  "depends_on": [],
+  "depends_on": [
+    "T-1"
+  ],
   "estimate": {
-    "effort": "medium",
-    "confidence": 0.7
+    "effort": "large",
+    "confidence": 0.6
   },
   "tdd": true,
   "impl_worker": "zighand-pi2",
@@ -39,8 +41,12 @@
   "merge_commit": null,
   "merge_conflicts": [],
   "judgments": {
-    "raw": {},
-    "model": null,
-    "source": null
+    "raw": {
+      "parallelizable": "safe@0.37",
+      "estimate": "large",
+      "acceptance_covers": 0.68
+    },
+    "model": "jev-1.14.0",
+    "source": "sheet"
   }
 }
