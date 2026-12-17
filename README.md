@@ -46,6 +46,8 @@ export OPENAI_API_KEY=sk-...
 | `--max-turns N` | 轮次预算 | 1000 |
 | `--timeout S` | bash 默认超时秒数 | 120 |
 | `--tui` | 交互终端 UI | 关 |
+| `--trust` | 记录 workdir 为可信（加载其 AGENTS.md） | 无旗标沿用已记录决定 |
+| `--no-trust` | 记录 workdir 为不可信 | 同上 |
 | `--undo` | 撤销最后一轮的 workdir 改动，不调模型 | 关 |
 | `--help` / `-h` | 用法 | |
 
@@ -77,7 +79,7 @@ key 取自 `--api-key-env` 指定的环境变量；未设置或为空则不发�
 
 ## config.json（人侧配置）
 
-hooks 与 compaction 只从 `<home>/config.json` 读取（默认 `~/.zighand/config.json`），绝不从仓库加载：仓库内容受模型/工具影响，不得配置执行策略。文件缺失、JSON 坏、类型不对都回落安全默认，不会让 turn 失败。注意与 `<home>/sessions/<id>/config.json` 区分：后者是框架写的会话边界记录（model/api_base/workdir/bash_timeout_s），不是配置入口。
+hooks、compaction 与目录信任决定（projects）只从 `<home>/config.json` 读取（默认 `~/.zighand/config.json`），绝不从仓库加载：仓库内容受模型/工具影响，不得配置执行策略。文件缺失、JSON 坏、类型不对都回落安全默认，不会让 turn 失败。注意与 `<home>/sessions/<id>/config.json` 区分：后者是框架写的会话边界记录（model/api_base/workdir/bash_timeout_s/project_instructions），不是配置入口。
 
 ### hooks
 
@@ -119,6 +121,40 @@ hooks 与 compaction 只从 `<home>/config.json` 读取（默认 `~/.zighand/con
 | `keep_recent_tokens` | 20000 | 尾部保留原文的 token 预算 |
 
 预算键须为整数（threshold ≥ 1，其余 ≥ 0，上限 2^53-1），非法字段单独回落默认。触发后把历史摘要成一条 user 消息 + 保留尾部原文，原对话归档到 `log/compaction-NNNN-*.json`。token 估算 `(chars+3)/4`，图片 part 按 4800 字符计。API 报上下文溢出（413/context_length_exceeded 等）时强制摘要一次再重试，仍超长则以 `context_full` 结束，不静默截断。
+
+## AGENTS.md 与目录信任边界
+
+新会话的首条 user 消息自动前置一个 `<context>` 块（resume 不重复注入）：
+
+```
+<context>
+<environment>
+cwd: /path/to/workdir
+os: macos
+shell: bash (commands run in bash -lc)
+date: 2026-12-17
+git repository: /path/to/repo        # 在 git 仓库内时才有这行
+</environment>
+<user_instructions path="<home>/AGENTS.md">...</user_instructions>
+<project_instructions path=".../AGENTS.md">...</project_instructions>
+</context>
+```
+
+- `<user_instructions>`：`<home>/AGENTS.md`，你自己的全局指令，存在即始终加载。
+- `<project_instructions>`：仅可信目录加载。从 git root（仓库外则 cwd）向下到 cwd 每层目录取一个文件：AGENTS.md 优先，其次 CLAUDE.md，外层在前。单文件超 40000 字符截断并附 `…[truncated; full file: <路径>]` 提示。
+
+信任模型（安全默认）：
+
+- 未决定（unknown）等同不可信：只有人明确 `--trust` 过的目录才加载项目 AGENTS.md；`--no-trust` 显式拒绝；不带旗标沿用已记录的决定。
+- 决定记录在 `<home>/config.json` 的 `projects` 键：`{"projects":{"<key>":"trusted"|"untrusted"}}`。key 是 git root（仓库外为 cwd 绝对路径），同仓库的子目录/worktree 共享一个决定。写入保留 hooks/compaction 等其它键；值被手改成其它字符串视为未决定。
+- 信任只控制自动注入，不限制工具读文件：模型仍可自行 `cat AGENTS.md`，是否遵从由模型判断。
+
+首次授信后同目录直接跑即可：
+
+```sh
+zighand --workdir ~/myproject --trust "任务"   # 记录 trusted 并开跑
+zighand --workdir ~/myproject "下一个任务"     # 沿用决定，无需再带旗标
+```
 
 ## transcript 可编辑语义
 
@@ -165,7 +201,8 @@ user 消息 content 数组里的图片 part 引用本地文件即可：
 
 ```
 <home>/                              # 默认 ~/.zighand
-  config.json                        # 人侧配置（hooks/compaction），见上
+  config.json                        # 人侧配置（hooks/compaction/projects），见上
+  AGENTS.md                          # 你的全局指令，始终随首条消息加载
   sessions/<id>/
     config.json                      # 会话边界记录（框架写）
     transcript.json                  # 唯一事实，可直接编辑
