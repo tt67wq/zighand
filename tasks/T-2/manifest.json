@@ -1,7 +1,7 @@
 {
   "task_id": "T-2",
   "type": "impl",
-  "status": "dispatched",
+  "status": "done",
   "depends_on": [
     "T-1"
   ],
@@ -37,8 +37,8 @@
     "review_sha": null,
     "test_report": null
   },
-  "merge_state": "pending",
-  "merge_commit": null,
+  "merge_state": "merged",
+  "merge_commit": "218d1b5",
   "merge_conflicts": [],
   "judgments": {
     "raw": {
