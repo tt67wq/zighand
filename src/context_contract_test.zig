@@ -44,7 +44,9 @@ test "trust: setTrust then trust round-trips; other config keys preserved" {
     try context.setTrust(io, alloc, home, home, false);
     try std.testing.expectEqual(context.Trust.untrusted, context.trust(io, alloc, home, home));
     // The hooks key survived both writes.
-    const cfg = try Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(alloc, &.{ home, "config.json" }), alloc, .unlimited);
+    const cfg_path = try std.fs.path.join(alloc, &.{ home, "config.json" });
+    defer alloc.free(cfg_path);
+    const cfg = try Io.Dir.cwd().readFileAlloc(io, cfg_path, alloc, .unlimited);
     defer alloc.free(cfg);
     try std.testing.expect(std.mem.indexOf(u8, cfg, "\"hooks\"") != null);
 }
