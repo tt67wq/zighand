@@ -9,6 +9,7 @@ pub const agent = @import("agent.zig");
 pub const hooks = @import("hooks.zig");
 pub const compaction = @import("compaction.zig");
 pub const imagefiles = @import("imagefiles.zig");
+pub const snapshots = @import("snapshots.zig");
 
 test {
     _ = @import("session_contract_test.zig");
@@ -30,4 +31,7 @@ test {
 }
 test {
     _ = @import("imagefiles_contract_test.zig");
+}
+test {
+    _ = @import("snapshots_contract_test.zig");
 }
