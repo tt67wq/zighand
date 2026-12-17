@@ -250,12 +250,13 @@ test "checkpoint: large untracked files are left out for good" {
     defer sn.deinit(alloc);
     const c1 = (try sn.checkpoint("t1")) orelse return error.TestUnexpectedResult;
     defer alloc.free(c1);
-    try sn.finish(c1);
-    // Deleting the big file is not part of the turn; undo must not resurrect it.
+    // The turn: edit small.txt and delete the big file. big.bin was excluded
+    // at checkpoint time, so undo must not resurrect it.
+    try write(alloc, io, env.work, "small.txt", "changed\n");
     const bp = try std.fs.path.join(alloc, &.{ env.work, "big.bin" });
     defer alloc.free(bp);
     try Io.Dir.cwd().deleteFile(io, bp);
-    try write(alloc, io, env.work, "small.txt", "changed\n");
+    try sn.finish(c1);
 
     const r = (try sn.undo()) orelse return error.TestUnexpectedResult;
     defer freeUndo(alloc, r);

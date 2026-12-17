@@ -13,6 +13,7 @@ const loop = @import("loop.zig");
 const hooks = @import("hooks.zig");
 const compaction = @import("compaction.zig");
 const imagefiles = @import("imagefiles.zig");
+const snapshots = @import("snapshots.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -71,6 +72,10 @@ pub const Agent = struct {
     overflow_compacted: bool = false,
     /// Human-side compaction settings, loaded once from <home>/config.json.
     compaction_settings: compaction.Settings = .{},
+    /// Per-turn workdir snapshots for --undo; null when unavailable.
+    snaps: ?snapshots.Snapshots = null,
+    /// This run's checkpoint commit; finish() records the turn end on it.
+    snap_commit: ?[]const u8 = null,
 
     pub fn start(io: Io, alloc: Allocator, home: []const u8, id: []const u8, cfg: Config, environ: *const std.process.Environ.Map) !Agent {
         var s = try session.Session.open(io, alloc, home, id);
@@ -111,6 +116,9 @@ pub const Agent = struct {
             .compaction_settings = compaction.settings(io, alloc, home),
         };
         errdefer self.items.deinit();
+        // Per-turn workdir snapshots; unavailable git or a disabled folder just
+        // leaves snaps null and the run proceeds without undo.
+        self.snaps = snapshots.Snapshots.init(io, alloc, home, s.root, id, cfg.workdir) catch null;
 
         // Resume: load transcript.json; on parse failure fall back to last_good.
         var loaded = session.Transcript.load(io, alloc, tp) catch |err| switch (err) {
@@ -147,8 +155,9 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        if (self.snap_commit) |c| self.alloc.free(c);
+        if (self.snaps) |*sn| sn.deinit(self.alloc);
         for (self.items.items) |*it| freeValue(self.alloc, it);
-        self.items.deinit();
         for (self.notes.items) |n| self.alloc.free(n);
         self.notes.deinit(self.alloc);
         self.alloc.free(self.id);
@@ -194,6 +203,38 @@ pub const Agent = struct {
 
     /// The headless run: work until the model replies without a tool call.
     pub fn run(self: *Agent) !Outcome {
+        // Checkpoint the workdir before the first model call; record the turn
+        // end when the run stops so --undo only claims this run's edits.
+        if (self.snaps) |*sn| {
+            if (self.snap_commit == null) {
+                self.snap_commit = try sn.checkpoint(self.firstTaskLabel());
+                if (self.snap_commit) |c| try self.journal("snapshot_checkpoint", "{{\"commit\":{f}}}", .{std.json.fmt(c, .{})});
+            }
+        }
+        const outcome = try self.runLoop();
+        if (self.snaps) |*sn| {
+            if (self.snap_commit) |c| {
+                sn.finish(c) catch {};
+                try self.journal("snapshot_finish", "{{\"commit\":{f}}}", .{std.json.fmt(c, .{})});
+            }
+        }
+        return outcome;
+    }
+
+    /// The first user message text, cut short, as the checkpoint label.
+    fn firstTaskLabel(self: *Agent) []const u8 {
+        for (self.items.items) |it| {
+            if (it != .object) continue;
+            const role = it.object.get("role") orelse continue;
+            if (role != .string or !std.mem.eql(u8, role.string, "user")) continue;
+            const content = it.object.get("content") orelse continue;
+            if (content == .string) return content.string[0..@min(content.string.len, 200)];
+            break;
+        }
+        return "task";
+    }
+
+    fn runLoop(self: *Agent) !Outcome {
         var empty_replies: u32 = 0;
         while (true) {
             if (self.cancel_requested.load(.acquire)) return self.interrupted();

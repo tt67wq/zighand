@@ -48,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
     var max_turns: u32 = 1000;
     var timeout_s: u32 = 120;
     var tui_mode = false;
+    var undo_mode = false;
     var task_words: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
@@ -88,6 +89,8 @@ pub fn main(init: std.process.Init) !void {
             timeout_s = std.fmt.parseInt(u32, try next(args, &i, a, err), 10) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--tui")) {
             tui_mode = true;
+        } else if (std.mem.eql(u8, a, "--undo")) {
+            undo_mode = true;
         } else if (std.mem.startsWith(u8, a, "--")) {
             try err.print("unknown option {s}\n", .{a});
             try err.flush();
@@ -95,6 +98,23 @@ pub fn main(init: std.process.Init) !void {
         } else {
             try task_words.append(arena, a);
         }
+    }
+
+    const home_dir = home orelse init.environ_map.get("ZIGHAND_HOME") orelse blk: {
+        const user_home = init.environ_map.get("HOME") orelse return error.NoHome;
+        break :blk try std.fs.path.join(arena, &.{ user_home, ".zighand" });
+    };
+    const id = session_id orelse try std.fmt.allocPrint(arena, "s-{d}", .{Io.Clock.real.now(io).toSeconds()});
+    const cwd = workdir orelse try std.process.currentPathAlloc(io, arena);
+
+    // --undo takes back the last turn's workdir edits; no model call happens.
+    if (undo_mode) {
+        runUndo(io, alloc, arena, home_dir, id, cwd, err) catch {
+            // The reason is already on stderr; exit non-zero without a second
+            // error trace overwriting it.
+            std.process.exit(1);
+        };
+        return;
     }
 
     const model_name = model orelse {
@@ -107,13 +127,6 @@ pub fn main(init: std.process.Init) !void {
         try err.flush();
         return error.InvalidArguments;
     };
-
-    const home_dir = home orelse init.environ_map.get("ZIGHAND_HOME") orelse blk: {
-        const user_home = init.environ_map.get("HOME") orelse return error.NoHome;
-        break :blk try std.fs.path.join(arena, &.{ user_home, ".zighand" });
-    };
-    const id = session_id orelse try std.fmt.allocPrint(arena, "s-{d}", .{Io.Clock.real.now(io).toSeconds()});
-    const cwd = workdir orelse try std.process.currentPathAlloc(io, arena);
 
     const task: ?[]const u8 = if (task_file) |tf|
         try Io.Dir.cwd().readFileAlloc(io, tf, arena, .limited(1 << 20))
@@ -165,6 +178,56 @@ pub fn main(init: std.process.Init) !void {
         .done, .interrupted => {},
         else => return error.RunFailed,
     }
+}
+
+/// --undo: take back the last turn's workdir edits and print the change list.
+fn runUndo(io: Io, alloc: std.mem.Allocator, arena: std.mem.Allocator, home: []const u8, id: []const u8, cwd: []const u8, err: *Io.Writer) !void {
+    _ = arena;
+    const sess_dir = try std.fs.path.join(alloc, &.{ home, "sessions", id });
+    defer alloc.free(sess_dir);
+    var sn = zighand.snapshots.Snapshots.init(io, alloc, home, sess_dir, id, cwd) catch |e| {
+        try err.print("undo: cannot open snapshots for {s} ({s})\n", .{ cwd, @errorName(e) });
+        try err.flush();
+        return error.UndoFailed;
+    };
+    defer sn.deinit(alloc);
+    if (sn.disabled) |d| {
+        try err.print("undo: {s}\n", .{d});
+        try err.flush();
+        return error.UndoFailed;
+    }
+    const result = sn.undo() catch |e| {
+        const reason = switch (e) {
+            error.Conflict => "someone changed the same lines the turn changed; nothing was restored",
+            error.NoTurnEnd => "the last checkpoint has no recorded turn end; authorship cannot be established",
+            error.OverlapAmbiguous => "another session overlapped this turn in the same folder; authorship is ambiguous",
+            error.UnsafeRestore => "a restore path crosses a link or a nested git repository; nothing was restored",
+            else => @errorName(e),
+        };
+        try err.print("undo: {s}\n", .{reason});
+        try err.flush();
+        return error.UndoFailed;
+    } orelse {
+        try err.print("undo: no checkpoints for session {s}\n", .{id});
+        try err.flush();
+        return error.UndoFailed;
+    };
+    defer {
+        alloc.free(result.entry.commit);
+        alloc.free(result.entry.label);
+        alloc.free(result.entry.owner);
+        if (result.entry.end) |x| alloc.free(x);
+        for (result.changes) |c| alloc.free(c.path);
+        alloc.free(result.changes);
+    }
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_w: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_w.interface;
+    try out.print("undone: {s}\n", .{result.entry.label});
+    for (result.changes) |c| {
+        try out.print("{c} {s}\n", .{ c.status, c.path });
+    }
+    try out.flush();
 }
 
 var sigint_flag: ?*std.atomic.Value(bool) = null;
