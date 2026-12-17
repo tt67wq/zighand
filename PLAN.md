@@ -103,3 +103,22 @@ fx 的 src/ui 不是独立库：render.zig 直接 import core/agent、core/hosts
 
 核心 ~2500-3500 行 Zig（含树外 calltrace 精简版 150-250 行）+ TUI ~1000-1500 行（含剥离的 fx 终端层）。对照：fx 本体数十万行（实测 72.5 万）——差两个量级，这正是 FreeHand 哲学的卖点，也是这个复刻项目能一个人做完的原因。
 
+## 七、验收记录
+
+### M1 headless 循环 — 完成（2026-12-17）
+
+- mock SSE 4 场景全绿（tests/e2e_mock.zig，f7cf2aa）；真实 DeepSeek 修 fizzbuzz bug 3 轮完成（7fe226f）。
+- 关键修复：std.http.Client 默认 advertise gzip/deflate/zstd，真实网关压缩 SSE，必须 response.readerDecompressing + 按 content_encoding 分配窗口缓冲。
+- journal/meter 完整；树外 trace 3 request+3 response；会话树内 grep 不到请求原文。
+
+### M2 可编辑上下文 — 完成（2026-12-17）
+
+| 验收项 | 证据 |
+| --- | --- |
+| ① 中途 sed 删大输出→下一轮请求变短 | 真实 DeepSeek 任务（sed2）：turn2 sleep 20 在途时把 42KB cat 输出替换为占位符，transcript 43991→1071 字节；trace 请求 turn2=46056 → turn3=3719 字节；journal `transcript_edit when=mid-turn items_before=5 items_after=5 tail=1`；模型随后重新取数并完成任务（counts2.txt 正确） |
+| ② 坏 JSON 不回滚 | e2e_mock broken-edit：沿用内存版 + notes「could not be loaded」，下一次 save 覆盖坏文件 |
+| ③ API 拒绝恢复 last_good | e2e_mock reject：孤立 tool result 被 400 拒绝 → 恢复 last_good + 拒绝说明回填 + journal transcript_revert，重试成功 |
+| ④ mid-turn 保尾 | e2e_mock mid-turn + 真实 sed2：本轮 tail 追加在编辑版之后，对话合法 |
+| ⑤ 中断合法化 | e2e_interrupt 两场景（789728d 红 → 15c2876 绿）：SIGINT mid-bash 补 interrupted 结果+note+journal interrupt 且可续跑；SIGKILL mid-bash 由重启 pairCalls 修复 |
+
+实现要点：cancel_requested 原子旗标（SIGINT handler 只翻旗标，async-signal-safe）；bash.runCancelable 50ms 切片轮询、killGroup 一次、cancelled 时 partial output 不给模型；runTool 前 save(false) 落盘 assistant 项供崩溃修复。e2e 夹具钩子 edit_before=N 在响应 N 前写文件（落在 turn N 末 save 之后的 between-turns 窗口），避免与 pre-tool save 竞争。
