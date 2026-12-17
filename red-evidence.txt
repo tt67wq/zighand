@@ -33,3 +33,14 @@ test transitive failure
 +- run test transitive failure
    +- compile test debug native 2 errors
 
+
+== T-4 worker re-verification in isolated worktree /Users/admin/worktrees/zighand-loop @ 4b42a2f ==
+
+$ zig build test   (exit code 1)
+Output byte-identical to the baseline evidence above (verified with diff).
+
+$ zig test src/loop_contract_test.zig   (exit code 1; isolates T-4 red from T-3's missing http.zig)
+src/loop.zig:1:1: error: unable to load "loop.zig": FileNotFound
+src/loop_contract_test.zig:2:22: note: file imported here
+const loop = @import("loop.zig");
+                     ^~~~~~~~~~
