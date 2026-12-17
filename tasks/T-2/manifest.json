@@ -1,7 +1,7 @@
 {
   "task_id": "T-2",
   "type": "impl",
-  "status": "queued",
+  "status": "dispatched",
   "depends_on": [
     "T-1"
   ],
@@ -28,8 +28,8 @@
   },
   "created_ts": "2026-12-17T10:15:00Z",
   "claim": {
-    "worker": null,
-    "role": null
+    "worker": "zighand-pi2",
+    "role": "impl"
   },
   "review_branch": null,
   "test_branch": null,

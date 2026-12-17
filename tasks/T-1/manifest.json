@@ -1,7 +1,7 @@
 {
   "task_id": "T-1",
   "type": "impl",
-  "status": "queued",
+  "status": "done",
   "depends_on": [],
   "estimate": {
     "effort": "medium",
@@ -25,8 +25,8 @@
   },
   "created_ts": "2026-12-17T10:15:00Z",
   "claim": {
-    "worker": null,
-    "role": null
+    "worker": "zighand-pi1",
+    "role": "impl"
   },
   "review_branch": null,
   "test_branch": null,
@@ -34,8 +34,8 @@
     "review_sha": null,
     "test_report": null
   },
-  "merge_state": "pending",
-  "merge_commit": null,
+  "merge_state": "merged",
+  "merge_commit": "0a528fb",
   "merge_conflicts": [],
   "judgments": {
     "raw": {
