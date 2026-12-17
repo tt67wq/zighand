@@ -114,7 +114,9 @@ pub const Agent = struct {
         try self.refreshSha();
 
         // A crash mid-turn can leave calls without results; repair before sending.
-        const repaired = try loop.pairCalls(alloc, &self.itemsValue(), "[harness] this tool call has no result: the agent process stopped before it returned");
+        var items_view = self.itemsValue();
+        const repaired = try loop.pairCalls(alloc, &items_view, "[harness] this tool call has no result: the agent process stopped before it returned");
+        self.items = items_view.array;
         if (repaired > 0) {
             try self.addNote("[harness] {d} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed.", .{repaired});
             try self.journal("tool_result_repair", "{{\"added\":{d}}}", .{repaired});
@@ -197,7 +199,8 @@ pub const Agent = struct {
                     const assistant = try loop.assistantItem(self.alloc, .{ .content = resp.content, .tool_calls = resp.tool_calls });
                     const reply_text = resp.content orelse "";
                     if (resp.tool_calls.len == 0 and std.mem.trim(u8, reply_text, " \t\r\n").len == 0) {
-                        freeValue(self.alloc, &.{ .object = assistant.object });
+                        var discarded = assistant;
+                        freeValue(self.alloc, &discarded);
                         empty_replies += 1;
                         if (empty_replies >= 3) {
                             return .{ .status = .error_, .summary = try self.alloc.dupe(u8, "the model returned no assistant text or tool calls in 3 consecutive responses") };
@@ -231,7 +234,7 @@ pub const Agent = struct {
 
     // ---- model call with bounded retries ------------------------------------
 
-    fn callWithRetries(self: *Agent, body_json: []const u8) !union(enum) { ok: zhhttp.Reply, api_error: zhhttp.ApiError, failed: zhhttp.CallError } {
+    fn callWithRetries(self: *Agent, body_json: []const u8) !zhhttp.Result {
         var attempt: u32 = 0;
         const limit: u32 = 4;
         while (true) {
@@ -249,7 +252,7 @@ pub const Agent = struct {
                     return r;
                 },
                 .failed => |e| {
-                    if (e == .InvalidResponse or attempt >= limit) return r;
+                    if (e == error.InvalidResponse or attempt >= limit) return r;
                     try self.backoff(attempt);
                     attempt += 1;
                 },
@@ -387,10 +390,12 @@ pub const Agent = struct {
         };
         var hit = false;
         for (markers) |m| {
-            if (std.ascii.indexOfIgnoreCase(body, m) != null) hit = true;
+            if (containsIgnoreCase(body, m)) hit = true;
         }
         if (!hit) return false;
-        const added = try loop.pairCalls(self.alloc, &self.itemsValue(), "[harness] this tool call has no result: the agent process stopped before it returned");
+        var items_view = self.itemsValue();
+        const added = try loop.pairCalls(self.alloc, &items_view, "[harness] this tool call has no result: the agent process stopped before it returned");
+        self.items = items_view.array;
         if (added == 0) return false;
         try self.addNote("[harness] {d} tool call(s) had no result; each got an error result. Re-run them if still needed.", .{added});
         try self.journal("tool_result_repair", "{{\"added\":{d}}}", .{added});
@@ -404,7 +409,18 @@ pub const Agent = struct {
             "context length",          "context window",  "exceeded the model's context size",
         };
         for (markers) |m| {
-            if (std.ascii.indexOfIgnoreCase(body, m) != null) return true;
+            if (containsIgnoreCase(body, m)) return true;
+        }
+        return false;
+    }
+
+    /// Case-insensitive substring search (std.ascii has no indexOfIgnoreCase in 0.17.1).
+    fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+        if (needle.len == 0) return true;
+        if (needle.len > haystack.len) return false;
+        var i: usize = 0;
+        while (i + needle.len <= haystack.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(haystack[i..][0..needle.len], needle)) return true;
         }
         return false;
     }
