@@ -112,9 +112,12 @@ test "e2e submit: second message reaches the second request and gets its own rep
     defer ag.deinit();
     try ag.seedTask("first question");
 
-    var fut1 = io.async(Script.serveAll, .{script});
+    // One server fiber for BOTH turns: serveAll loops until all responses are
+    // served, so a per-turn fiber would still sit in accept after turn one and
+    // fut.await would block forever (proven by sample: __accept on the server
+    // thread while the main thread waits in Future.await).
+    var fut = io.async(Script.serveAll, .{script});
     const o1 = try ag.run();
-    fut1.await(io);
     defer alloc.free(o1.summary);
     try std.testing.expectEqual(agent_mod.Outcome.Status.done, o1.status);
     try std.testing.expectEqualStrings("first answer", o1.summary);
@@ -122,9 +125,8 @@ test "e2e submit: second message reaches the second request and gets its own rep
     // A leftover cancel flag from a previous interrupt must not kill the new turn.
     ag.cancel_requested.store(true, .release);
 
-    var fut2 = io.async(Script.serveAll, .{script});
     const o2 = try ag.submit("second question");
-    fut2.await(io);
+    fut.await(io);
     defer alloc.free(o2.summary);
     try std.testing.expectEqual(agent_mod.Outcome.Status.done, o2.status);
     try std.testing.expectEqualStrings("second answer", o2.summary);

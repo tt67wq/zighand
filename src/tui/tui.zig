@@ -24,8 +24,10 @@ const RunState = struct {
     err: ?anyerror = null,
 };
 
-fn agentThread(ag: *agent_mod.Agent, st: *RunState) void {
-    const outcome = ag.run() catch |e| {
+fn agentThread(ag: *agent_mod.Agent, st: *RunState, submit_text: ?[]const u8) void {
+    // A TUI submission appends the person's message and runs one turn
+    // (FreeHand submit); the CLI-seeded first task goes through run() directly.
+    const outcome = (if (submit_text) |text| ag.submit(text) else ag.run()) catch |e| {
         st.mutex.lockUncancelable(ag.io);
         st.err = e;
         st.running = false;
@@ -62,7 +64,7 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
     // If the session was seeded with a task (CLI argv), start it immediately.
     if (ag.items.items.len > 0) {
         st.running = true;
-        worker = io.async(agentThread, .{ ag, &st });
+        worker = io.async(agentThread, .{ ag, &st, null });
     }
 
     var pending: std.ArrayList(u8) = .empty;
@@ -162,11 +164,9 @@ pub fn run(io: Io, alloc: Allocator, ag: *agent_mod.Agent) !void {
             }
             if (submit and !st.running) {
                 const text = try ed.takeText();
-                defer alloc.free(text);
-                try ag.seedTask(text);
                 setStatus(&status_line, alloc, "", .{}); // fresh run: clear stale status
                 st.running = true;
-                worker = io.async(agentThread, .{ ag, &st });
+                worker = io.async(agentThread, .{ ag, &st, text });
             }
         }
         if (pos > 0) {

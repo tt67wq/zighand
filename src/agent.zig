@@ -220,6 +220,25 @@ pub const Agent = struct {
         try self.save(true);
     }
 
+    /// Interactive submission (FreeHand runtime/agent.py submit @ f0e2395):
+    /// append the person's message as a NEW user item — always, even on a
+    /// non-empty transcript — clear a leftover cancel flag, reset the per-run
+    /// overflow allowance, journal, save, then run one turn. seedTask stays the
+    /// first-message seeder; this is what the TUI submits through.
+    pub fn submit(self: *Agent, text: []const u8) !Outcome {
+        var msg: std.json.ObjectMap = .empty;
+        errdefer msg.deinit(self.alloc);
+        try msg.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
+        try msg.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, text) });
+        try self.items.append(.{ .object = msg });
+        self.cancel_requested.store(false, .release);
+        self.overflow_compacted = false;
+        try self.journal("user", "{{\"text\":{f}}}", .{std.json.fmt(text, .{})});
+        try self.captureImages();
+        try self.save(true);
+        return self.run();
+    }
+
     /// The headless run: work until the model replies without a tool call.
     pub fn run(self: *Agent) !Outcome {
         // Checkpoint the workdir before the first model call; record the turn
