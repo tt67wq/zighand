@@ -151,7 +151,7 @@ test "call handles plain content stream and non-stream JSON fallback" {
 
     // Server ignored stream:true and answered one JSON object.
     const json =
-        \\"{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}
+        \\{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}
     ;
     const m2 = try Mock.start(alloc, io, .ok, "application/json", json, false);
     defer m2.stop();
