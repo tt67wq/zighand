@@ -135,3 +135,16 @@ fx 的 src/ui 不是独立库：render.zig 直接 import core/agent、core/hosts
 实现要点：vendor fx 纯层（display_width/text_utils/vt_engine/sequences 等，单测 dw31/tu76/vt200/seq8 绿，9ece48a）；term/input 两子 channel 契约先行（b96eebc/0657a33，零偏离）；view.zig transcript 视图（ee85255）；主循环 agent 跑 io.async worker、50ms poll stdin、bracketed paste 内联（8f076b0）。
 
 关键修复（a812149）：① Term.deinit 恢复 termios 用 .NOW 而非 .FLUSH——TCSAFLUSH 等待 tty 输出排空，PTY master 停止读取时永久阻塞（sample(1) 定位主线程卡在 tcsetattr ioctl）；② agent callWithRetries catch/.failed 路径检查 cancel_requested 返回 interrupted()，API 失败时 Ctrl+C 不再被 error_ 吞掉；③ 首绘强制（rendered_items=maxInt）、status 优先于 running hint、新任务清 stale status、quit 后跳过 repaint。全量 zig build test 绿。
+
+### M4 兜底完整 — 完成（2026-12-17）
+
+| 验收项 | 证据 |
+| --- | --- |
+| pre_bash 钩子拦一条命令 | tests/e2e_hooks.zig（c4c65c9）：真二进制 + 脚本 SSE，pre_bash exit 1 拦截 forbidden 命令，模型收到 "bash: blocked by hook: policy-refused"，marker 文件不存在；post_bash 观察事件落盘（event/command/exit_code/session 齐全） |
+| 贴窗口触发摘要且默认关 | tests/e2e_compaction.zig 3 场景（774675b）：threshold 触发滚动摘要（请求体变短、归档 log/compaction-NNNN）；默认关闭不摘要；overflow 400 一次强制重试成功 |
+| 图片 part 跑通 | tests/e2e_images.zig 2 场景（1292586）：本地 PNG 冻结到 image-blobs/<sha256>，transcript 存 zighand-image: 引用，请求体展开 data:image/png;base64；坏文件降级 "[harness] image not sent" text part，不建 blob |
+| 撤销回上一轮 | tests/e2e_snapshots.zig 2 场景（9d50d8c）：一轮 bash 改/增/删文件后 --undo 全部取回，轮后他人改的另一 hunk 经 merge-file 保留；同行冲突整体拒绝（文件不动、checkpoint 保留、非零退出带原因）；二次 --undo 无 checkpoint 非零退出 |
+
+实现要点：hooks/compaction/imagefiles/snapshots 四模块均契约+红先行（146590c/455ecef/42523b7/358411f）。snapshots 共享私有 git 仓库 <home>/snapshots/<basename>-<sha256(realpath)[:16]>，work tree 即 workdir，绝不写项目自身 .git；alternates 只读借用项目对象库；大文件（>1MB）一旦排除本会话不再纳入；flock 跨进程互斥+清 stale index.lock；undo 单轮 merge-file 保他人改动，conflict/NoTurnEnd/OverlapAmbiguous/UnsafeRestore 全部先检后改。agent run() 首轮前 checkpoint、结束时 finish，journal snapshot_checkpoint/snapshot_finish。--undo 不需要 model/api-base。
+
+调试教训：① ArrayList 分段 appendSlice 会在扩容时使先前 append 的 slice 悬空（argv 变 UUU 垃圾），须 ensureTotalCapacityPrecise 一次分配；② realPathFileAlloc 返回 sentinel slice，直接 alloc.free 长度不匹配，须 dupe 成普通 slice；③ git init 拒绝父目录不存在的 --git-dir；④ CLI 错误路径 return error 会触发第二条 error trace 覆盖已打印的原因，用 std.process.exit(1)。全量 zig build test 绿。
