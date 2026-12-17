@@ -22,6 +22,7 @@ const usage_text =
     \\  --task-file PATH  read the task from a file instead of argv
     \\  --max-turns N     loop budget (default 1000)
     \\  --timeout S       default bash timeout seconds (default 120)
+    \\  --tui             interactive terminal UI (M3)
     \\
     \\With no task text and an existing session, the run resumes it.
     \\
@@ -46,6 +47,7 @@ pub fn main(init: std.process.Init) !void {
     var task_file: ?[]const u8 = null;
     var max_turns: u32 = 1000;
     var timeout_s: u32 = 120;
+    var tui_mode = false;
     var task_words: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
@@ -84,6 +86,8 @@ pub fn main(init: std.process.Init) !void {
             max_turns = std.fmt.parseInt(u32, try next(args, &i, a, err), 10) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, a, "--timeout")) {
             timeout_s = std.fmt.parseInt(u32, try next(args, &i, a, err), 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--tui")) {
+            tui_mode = true;
         } else if (std.mem.startsWith(u8, a, "--")) {
             try err.print("unknown option {s}\n", .{a});
             try err.flush();
@@ -132,8 +136,15 @@ pub fn main(init: std.process.Init) !void {
     if (task) |t| try ag.seedTask(t);
 
     // SIGINT: ask the loop to stop; it tidies open calls at the next checkpoint.
-    // The handler only flips an atomic flag (async-signal-safe).
+    // The handler only flips an atomic flag (async-signal-safe). In TUI mode
+    // raw mode has ISIG off, so Ctrl+C arrives as a key and the TUI flips the
+    // same flag itself; installing the handler is harmless either way.
     installSigint(&ag.cancel_requested);
+
+    if (tui_mode) {
+        try @import("tui/tui.zig").run(io, alloc, &ag);
+        return;
+    }
 
     try err.print("session {s} | model {s} | api {s}\n", .{ ag.s.root, cfg.model, cfg.api_base });
     try err.flush();
