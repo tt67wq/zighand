@@ -24,6 +24,9 @@ const usage_text =
     \\  --max-turns N     loop budget (default 1000)
     \\  --timeout S       default bash timeout seconds (default 120)
     \\  --tui             interactive terminal UI (M3)
+    \\  --trust           record this workdir as trusted (loads its AGENTS.md)
+    \\  --no-trust        record this workdir as untrusted
+    \\  --undo            take back the last turn's workdir edits
     \\
     \\With no task text and an existing session, the run resumes it.
     \\
@@ -51,6 +54,7 @@ pub fn main(init: std.process.Init) !void {
     var timeout_s: u32 = 120;
     var tui_mode = false;
     var undo_mode = false;
+    var trust_flag: ?bool = null;
     var task_words: std.ArrayList([]const u8) = .empty;
 
     var i: usize = 1;
@@ -100,6 +104,10 @@ pub fn main(init: std.process.Init) !void {
             tui_mode = true;
         } else if (std.mem.eql(u8, a, "--undo")) {
             undo_mode = true;
+        } else if (std.mem.eql(u8, a, "--trust")) {
+            trust_flag = true;
+        } else if (std.mem.eql(u8, a, "--no-trust")) {
+            trust_flag = false;
         } else if (std.mem.startsWith(u8, a, "--")) {
             try err.print("unknown option {s}\n", .{a});
             try err.flush();
@@ -115,6 +123,17 @@ pub fn main(init: std.process.Init) !void {
     };
     const id = session_id orelse try std.fmt.allocPrint(arena, "s-{d}", .{Io.Clock.real.now(io).toSeconds()});
     const cwd = workdir orelse try std.process.currentPathAlloc(io, arena);
+
+    // --trust / --no-trust records the directory decision before the session
+    // starts; without a flag the recorded decision stands (undecided excludes
+    // project instructions).
+    if (trust_flag) |t| {
+        zighand.context.setTrust(io, alloc, home_dir, cwd, t) catch {
+            try err.writeAll("could not record the trust decision\n");
+            try err.flush();
+            std.process.exit(1);
+        };
+    }
 
     // --undo takes back the last turn's workdir edits; no model call happens.
     if (undo_mode) {

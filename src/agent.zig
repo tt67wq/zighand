@@ -16,6 +16,7 @@ const imagefiles = @import("imagefiles.zig");
 const snapshots = @import("snapshots.zig");
 const anthropic = @import("anthropic.zig");
 const responses = @import("responses.zig");
+const context = @import("context.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -80,16 +81,22 @@ pub const Agent = struct {
     snaps: ?snapshots.Snapshots = null,
     /// This run's checkpoint commit; finish() records the turn end on it.
     snap_commit: ?[]const u8 = null,
+    /// Whether project AGENTS.md may load (trust decided once at start).
+    project_instructions: bool = false,
 
     pub fn start(io: Io, alloc: Allocator, home: []const u8, id: []const u8, cfg: Config, environ: *const std.process.Environ.Map) !Agent {
         var s = try session.Session.open(io, alloc, home, id);
         errdefer s.deinit(alloc);
 
+        // Trust decided once at start: only an explicit trusted record loads
+        // project AGENTS.md; undecided is treated as untrusted (safe default).
+        const project_instructions = context.trust(io, alloc, home, cfg.workdir) == .trusted;
+
         // config.json is the session boundary record; write what we run with.
         const cfg_json = try std.fmt.allocPrint(alloc,
-            \\{{"model":"{s}","api_base":"{s}","workdir":"{s}","bash_timeout_s":{d}}}
+            \\{{"model":"{s}","api_base":"{s}","workdir":"{s}","bash_timeout_s":{d},"project_instructions":{}}}
             \\
-        , .{ cfg.model, cfg.api_base, cfg.workdir, cfg.bash_timeout_s });
+        , .{ cfg.model, cfg.api_base, cfg.workdir, cfg.bash_timeout_s, project_instructions });
         defer alloc.free(cfg_json);
         const cfg_path = try std.fs.path.join(alloc, &.{ s.root, "config.json" });
         defer alloc.free(cfg_path);
@@ -118,6 +125,7 @@ pub const Agent = struct {
             .home = home,
             .id = try alloc.dupe(u8, id),
             .compaction_settings = compaction.settings(io, alloc, home),
+            .project_instructions = project_instructions,
         };
         errdefer self.items.deinit();
         // Per-turn workdir snapshots; unavailable git or a disabled folder just
@@ -195,12 +203,18 @@ pub const Agent = struct {
     }
 
     /// Seed a fresh session with the task text as the first user message.
+    /// The environment/instructions context block is prepended once; a resumed
+    /// session (items non-empty) never re-injects it.
     pub fn seedTask(self: *Agent, task: []const u8) !void {
         if (self.items.items.len != 0) return;
+        const ctx = try context.contextBlock(self.io, self.alloc, self.home, self.cfg.workdir, self.project_instructions, 40000);
+        defer self.alloc.free(ctx);
+        const content = try std.mem.concat(self.alloc, u8, &.{ ctx, task });
+        defer self.alloc.free(content);
         var msg: std.json.ObjectMap = .empty;
         errdefer msg.deinit(self.alloc);
         try msg.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
-        try msg.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, task) });
+        try msg.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, content) });
         try self.items.append(.{ .object = msg });
         try self.captureImages();
         try self.save(true);
@@ -733,8 +747,8 @@ pub const Agent = struct {
 
     fn appendStatusLine(self: *Agent) !void {
         const est = try loop.estimateTokens(self.alloc, self.itemsValue());
-        const context = if (self.last_context_tokens > 0) self.last_context_tokens else est;
-        const line = try session.statusLine(self.alloc, self.turn, context, self.input_tokens, self.output_tokens, if (self.cost_known) self.cost_usd else 0, self.elapsedSeconds());
+        const ctx_tokens = if (self.last_context_tokens > 0) self.last_context_tokens else est;
+        const line = try session.statusLine(self.alloc, self.turn, ctx_tokens, self.input_tokens, self.output_tokens, if (self.cost_known) self.cost_usd else 0, self.elapsedSeconds());
         defer self.alloc.free(line);
         var note: std.json.ObjectMap = .empty;
         errdefer note.deinit(self.alloc);
