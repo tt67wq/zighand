@@ -131,6 +131,10 @@ pub fn main(init: std.process.Init) !void {
     defer ag.deinit();
     if (task) |t| try ag.seedTask(t);
 
+    // SIGINT: ask the loop to stop; it tidies open calls at the next checkpoint.
+    // The handler only flips an atomic flag (async-signal-safe).
+    installSigint(&ag.cancel_requested);
+
     try err.print("session {s} | model {s} | api {s}\n", .{ ag.s.root, cfg.model, cfg.api_base });
     try err.flush();
 
@@ -147,9 +151,25 @@ pub fn main(init: std.process.Init) !void {
     try err.flush();
 
     switch (outcome.status) {
-        .done => {},
+        .done, .interrupted => {},
         else => return error.RunFailed,
     }
+}
+
+var sigint_flag: ?*std.atomic.Value(bool) = null;
+
+fn sigintHandler(_: std.posix.SIG) callconv(.c) void {
+    if (sigint_flag) |f| f.store(true, .release);
+}
+
+fn installSigint(flag: *std.atomic.Value(bool)) void {
+    sigint_flag = flag;
+    const act: std.posix.Sigaction = .{
+        .handler = .{ .handler = sigintHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.INT, &act, null);
 }
 
 test "simple test" {

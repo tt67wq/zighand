@@ -22,6 +22,9 @@ pub const Result = struct {
     /// (SIGKILL -> 137). Always 137 when `timed_out`.
     exit_code: u8,
     timed_out: bool,
+    /// The caller asked to stop (cancel flag): the group was killed and the
+    /// partial output is not the command's result.
+    cancelled: bool = false,
     /// stdout+stderr interleaved exactly as the kernel delivered them. Caller frees.
     output: []const u8,
 };
@@ -33,13 +36,19 @@ const settle_seconds = 2;
 const max_poll_ns = 25 * std.time.ns_per_ms;
 
 pub fn run(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_s: u32) !Result {
+    return runCancelable(io, alloc, command, cwd, timeout_s, null);
+}
+
+/// Like run, but polls `cancel` while waiting; when it turns true the process
+/// group is killed once and the result carries cancelled=true.
+pub fn runCancelable(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_s: u32, cancel: ?*const std.atomic.Value(bool)) !Result {
     return switch (builtin.os.tag) {
         .windows, .wasi => error.UnsupportedPlatform,
-        else => runPosix(io, alloc, command, cwd, timeout_s),
+        else => runPosix(io, alloc, command, cwd, timeout_s, cancel),
     };
 }
 
-fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_s: u32) !Result {
+fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_s: u32, cancel: ?*const std.atomic.Value(bool)) !Result {
     // One pipe for both streams keeps their relative order; CLOEXEC keeps the
     // ends out of unrelated concurrent spawns.
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -72,6 +81,7 @@ fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const 
     var term: ?std.process.Child.Term = null;
     var eof = false;
     var timed_out = false;
+    var cancelled = false;
     var settled = false;
     defer {
         if (!settled) {
@@ -93,7 +103,7 @@ fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const 
     while (true) {
         // Reap only once no kill can be needed anymore: after EOF, or after the
         // group was already signalled.
-        if (term == null and (eof or timed_out)) {
+        if (term == null and (eof or timed_out or cancelled)) {
             if (reapLeader(pid)) |reaped| {
                 term = reaped;
                 child.id = null; // reaped here; std must not wait for it again
@@ -101,7 +111,13 @@ fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const 
         }
         if (eof and term != null) break;
 
-        if (!timed_out and deadline.durationFromNow(io).raw.nanoseconds <= 0) {
+        if (!timed_out and !cancelled and cancel != null and cancel.?.load(.acquire)) {
+            // The person stopped the turn: kill the group once, drain briefly.
+            killGroup(pid);
+            cancelled = true;
+            settle_deadline = .fromNow(io, .{ .raw = .fromSeconds(settle_seconds), .clock = .awake });
+        }
+        if (!timed_out and !cancelled and deadline.durationFromNow(io).raw.nanoseconds <= 0) {
             // First and only signal to the group; the leader is unreaped, so the pgid is ours.
             killGroup(pid);
             timed_out = true;
@@ -117,7 +133,11 @@ fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const 
             continue;
         }
 
-        batch.awaitConcurrent(io, .{ .deadline = limit }) catch |err| switch (err) {
+        // Bound each wait so the cancel flag is polled even when no output arrives.
+        const remaining_ns = limit.durationFromNow(io).raw.nanoseconds;
+        const slice_ns: i96 = @min(remaining_ns, 50 * std.time.ns_per_ms);
+        const slice = Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromNanoseconds(@max(slice_ns, 1)), .clock = .awake });
+        batch.awaitConcurrent(io, .{ .deadline = slice }) catch |err| switch (err) {
             error.Timeout => continue, // deadline handling happens at the top of the loop
             else => |e| return e,
         };
@@ -146,8 +166,9 @@ fn runPosix(io: Io, alloc: std.mem.Allocator, command: []const u8, cwd: []const 
     const output = try out.toOwnedSlice(alloc);
     settled = true;
     return .{
-        .exit_code = if (timed_out) 137 else exitCode(term orelse .{ .unknown = 0 }),
+        .exit_code = if (timed_out or cancelled) 137 else exitCode(term orelse .{ .unknown = 0 }),
         .timed_out = timed_out,
+        .cancelled = cancelled,
         .output = output,
     };
 }

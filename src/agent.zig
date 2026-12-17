@@ -28,7 +28,7 @@ pub const Outcome = struct {
     /// Final reply text or a stop reason. Owned by the Agent allocator.
     summary: []const u8,
 
-    pub const Status = enum { done, error_, stopped_max_turns, context_full };
+    pub const Status = enum { done, error_, stopped_max_turns, context_full, interrupted };
 };
 
 pub const Agent = struct {
@@ -55,6 +55,9 @@ pub const Agent = struct {
     cost_known: bool = true,
     last_context_tokens: u64 = 0,
     t0: Io.Timestamp,
+    /// Set by the SIGINT handler (main installs it); run() checks it at turn
+    /// boundaries and between tool calls, then tidies via interrupted().
+    cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn start(io: Io, alloc: Allocator, home: []const u8, id: []const u8, cfg: Config, environ: *const std.process.Environ.Map) !Agent {
         var s = try session.Session.open(io, alloc, home, id);
@@ -154,6 +157,7 @@ pub const Agent = struct {
     pub fn run(self: *Agent) !Outcome {
         var empty_replies: u32 = 0;
         while (true) {
+            if (self.cancel_requested.load(.acquire)) return self.interrupted();
             if (self.turn >= self.cfg.max_turns) {
                 return .{ .status = .stopped_max_turns, .summary = try self.alloc.dupe(u8, "max_turns reached") };
             }
@@ -213,11 +217,13 @@ pub const Agent = struct {
                     if (reply_text.len > 0) try self.journal("assistant", "{{\"chars\":{d}}}", .{reply_text.len});
 
                     for (resp.tool_calls, 1..) |call, k| {
+                        if (self.cancel_requested.load(.acquire)) return self.interrupted();
                         const result = try self.runTool(call, k);
                         defer self.alloc.free(result);
                         const item = try loop.toolResultItem(self.alloc, call.id, result);
                         try self.items.append(item);
                     }
+                    if (self.cancel_requested.load(.acquire)) return self.interrupted();
 
                     try self.adoptEdits("mid-turn");
                     try self.flushNotes();
@@ -230,6 +236,22 @@ pub const Agent = struct {
                 },
             }
         }
+    }
+
+    // ---- interruption ---------------------------------------------------------
+
+    /// FreeHand interrupted(): close every open call with the interrupted text,
+    /// note the interruption, journal it, save. The session stays resumable.
+    fn interrupted(self: *Agent) !Outcome {
+        var items_view = self.itemsValue();
+        _ = try loop.pairCalls(self.alloc, &items_view, "[interrupted by the user before this finished]");
+        self.items = items_view.array;
+        try self.addNote("[harness] the user interrupted your previous turn.", .{});
+        try self.flushNotes();
+        try self.journal("interrupt", "{{\"turn\":{d}}}", .{self.turn});
+        self.cancel_requested.store(false, .release);
+        try self.save(true);
+        return .{ .status = .interrupted, .summary = try self.alloc.dupe(u8, "interrupted by the user") };
     }
 
     // ---- model call with bounded retries ------------------------------------
@@ -307,12 +329,19 @@ pub const Agent = struct {
         defer self.alloc.free(out_name);
         const out_path = try std.fs.path.join(self.alloc, &.{ self.s.root, "log", "tool-outputs", out_name });
         defer self.alloc.free(out_path);
-
         const t1 = Io.Clock.awake.now(self.io);
-        const res = bash.run(self.io, self.alloc, command, self.cfg.workdir, timeout) catch |err| {
+        // Persist the assistant item before the command runs: a crash or SIGKILL
+        // mid-bash must leave the open call on disk so the restart repair
+        // (pairCalls) has something to answer. Mid-turn adoption still happens
+        // after the tools, against this save's sha.
+        try self.save(false);
+        const res = bash.runCancelable(self.io, self.alloc, command, self.cfg.workdir, timeout, &self.cancel_requested) catch |err| {
             return std.fmt.allocPrint(self.alloc, "bash: the tool call failed ({s})", .{@errorName(err)});
         };
         defer self.alloc.free(res.output);
+        // A cancelled command's partial output is not shown to the model; the
+        // loop's next checkpoint tidies the open call with the interrupted text.
+        if (res.cancelled) return self.alloc.dupe(u8, "[interrupted by the user before this finished]");
         const dur_s = @as(f64, @floatFromInt(Io.Clock.awake.now(self.io).nanoseconds - t1.nanoseconds)) / std.time.ns_per_s;
 
         // Full output goes to log/tool-outputs/ with the command line on top.

@@ -13,9 +13,11 @@ const agent_mod = zighand.agent;
 const Script = struct {
     /// One SSE body per expected request, in order.
     responses: []const []const u8,
-    /// Optional: rewrite transcript.json after request N's body has been read,
-    /// before its response is served. The agent adopts it on the NEXT call.
-    edit_after_request: ?usize = null,
+    /// Optional: rewrite transcript.json just before serving response N.
+    /// edit_before=N lands after turn N's end-of-turn save (the between-turns
+    /// window); the mid-turn window is exercised by a bash command editing the
+    /// file while its tool call runs.
+    edit_before: ?usize = null,
     edit_payload: []const u8 = "",
     /// Optional: serve this HTTP error body instead of responses[at] once.
     reject_at: ?usize = null,
@@ -69,7 +71,7 @@ const Script = struct {
         const at = self.served;
         self.served += 1;
 
-        if (self.edit_after_request != null and self.edit_after_request.? == at) {
+        if (self.edit_before != null and self.edit_before.? == at) {
             const tp = try std.fs.path.join(self.alloc, &.{ self.session_root, "transcript.json" });
             defer self.alloc.free(tp);
             try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = tp, .data = self.edit_payload });
@@ -290,7 +292,12 @@ test "e2e broken edit keeps in-memory transcript and notes the failure" {
 
     const Cfg = struct {
         fn apply(s: *Script) void {
-            s.edit_after_request = 1;
+            // Between-turns window: after turn 1's end-of-turn save, before
+            // request 2. Turn 2 adopts the broken file at its start and keeps
+            // the in-memory transcript; the pre-tool crash-consistency save
+            // later overwrites the broken file (FreeHand semantic: no rollback,
+            // the next save simply writes the in-memory version).
+            s.edit_before = 1;
             s.edit_payload = "{broken json";
         }
     };
@@ -332,10 +339,10 @@ test "e2e API rejection of unverified edit restores last_good and retries" {
 
     const Cfg = struct {
         fn apply(s: *Script) void {
-            // Between-turns edit: lands after request 1's body is read (turn 1
-            // already saved). Turn 2 adopts it (edited_pending), the API rejects
+            // Between-turns edit: lands after turn 1's end-of-turn save, before
+            // request 2. Turn 2 adopts it (edited_pending), the API rejects
             // request 2, we revert to last_good and retry as request 3.
-            s.edit_after_request = 0;
+            s.edit_before = 1;
             s.edit_payload = "{\"items\":[{\"role\":\"tool\",\"tool_call_id\":\"orphan\",\"content\":\"no matching call\"}]}";
             s.reject_at = 1;
             s.reject_body = "{\"error\":{\"message\":\"messages[1].content: invalid tool history\",\"type\":\"invalid_request_error\"}}";
