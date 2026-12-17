@@ -18,3 +18,4 @@ test "basic add functionality" {
 }
 
 test { _ = @import("session_contract_test.zig"); }
+test { _ = @import("provider_bash_contract_test.zig"); }
