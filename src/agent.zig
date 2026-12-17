@@ -11,6 +11,7 @@ const bash = @import("bash.zig");
 const zhhttp = @import("http.zig");
 const loop = @import("loop.zig");
 const hooks = @import("hooks.zig");
+const compaction = @import("compaction.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +23,8 @@ pub const Config = struct {
     bash_timeout_s: u32 = 120,
     tool_output_max_chars: usize = 40000,
     max_turns: u32 = 1000,
+    /// Model context window for the compaction threshold; null = fixed only.
+    context_window: ?u64 = null,
 };
 
 pub const Outcome = struct {
@@ -63,6 +66,10 @@ pub const Agent = struct {
     /// Set by the SIGINT handler (main installs it); run() checks it at turn
     /// boundaries and between tool calls, then tidies via interrupted().
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// One forced overflow compaction per run (FreeHand overflow_compacted).
+    overflow_compacted: bool = false,
+    /// Human-side compaction settings, loaded once from <home>/config.json.
+    compaction_settings: compaction.Settings = .{},
 
     pub fn start(io: Io, alloc: Allocator, home: []const u8, id: []const u8, cfg: Config, environ: *const std.process.Environ.Map) !Agent {
         var s = try session.Session.open(io, alloc, home, id);
@@ -100,6 +107,7 @@ pub const Agent = struct {
             .t0 = Io.Clock.real.now(io),
             .home = home,
             .id = try alloc.dupe(u8, id),
+            .compaction_settings = compaction.settings(io, alloc, home),
         };
         errdefer self.items.deinit();
 
@@ -171,6 +179,9 @@ pub const Agent = struct {
             }
             try self.adoptEdits("before the call");
             try self.flushNotes();
+            // Rolling summary before the request when the estimate crosses the
+            // threshold (FreeHand agent loop; one forced overflow retry below).
+            if (!self.overflow_compacted) _ = try self.compactContext(false);
             self.turn += 1;
 
             const body = try loop.requestBody(self.alloc, self.cfg.model, self.prompt, self.itemsValue());
@@ -200,7 +211,11 @@ pub const Agent = struct {
                         continue;
                     }
                     if (e.status == 400 and try self.repairPairsIfUnpaired(e.body)) continue;
-                    if (isContextOverflow(e.body)) {
+                    if (compaction.overflow(e.status, e.body)) {
+                        if (!self.overflow_compacted and try self.compactContext(true)) {
+                            self.overflow_compacted = true;
+                            continue;
+                        }
                         return .{ .status = .context_full, .summary = try self.alloc.dupe(u8, "the context no longer fits the model's window") };
                     }
                     return .{ .status = .error_, .summary = try std.fmt.allocPrint(self.alloc, "HTTP {d}: {s}", .{ e.status, e.body[0..@min(e.body.len, 1500)] }) };
@@ -458,15 +473,154 @@ pub const Agent = struct {
         return true;
     }
 
-    fn isContextOverflow(body: []const u8) bool {
-        const markers = [_][]const u8{
-            "context_length_exceeded", "maximum context", "prompt is too long",
-            "context length",          "context window",  "exceeded the model's context size",
+    // ---- compaction ----------------------------------------------------------
+
+    /// Rolling summary (FreeHand agent.compact_context). Returns true when the
+    /// transcript was replaced by [summary item] + kept tail. force bypasses
+    /// the threshold check (overflow retry). Every failure path leaves the
+    /// transcript untouched and journals compaction_failed.
+    fn compactContext(self: *Agent, force: bool) !bool {
+        const s = self.compaction_settings;
+        if (!s.enabled and !force) return false;
+        // force (overflow retry) works without any configured threshold.
+        const limit = compaction.threshold(s, self.cfg.context_window);
+        if (!force and limit == null) return false;
+
+        const prompt_est = try compaction.estimate(self.alloc, .{ .string = self.prompt });
+        const items_est = try compaction.estimate(self.alloc, self.itemsValue());
+        const before = prompt_est + items_est;
+        if (!force and before <= limit.?) return false;
+
+        const prepared = (try compaction.prepare(self.alloc, self.items.items, s.keep_recent_tokens)) orelse {
+            try self.journal("compaction_failed", "{{\"reason\":\"no safe cut\"}}", .{});
+            return false;
         };
-        for (markers) |m| {
-            if (containsIgnoreCase(body, m)) return true;
+        defer compaction.freePrepared(self.alloc, prepared);
+        if (prepared.history.len == 0) {
+            try self.journal("compaction_failed", "{{\"reason\":\"empty history\"}}", .{});
+            return false;
         }
-        return false;
+
+        const summary_prompt = try compaction.prompt(self.alloc, prepared.history, prepared.previous, prepared.prefix.len > 0);
+        defer self.alloc.free(summary_prompt);
+        const summary = (try self.summaryRequest(summary_prompt)) orelse {
+            try self.journal("compaction_failed", "{{\"reason\":\"summary request failed\"}}", .{});
+            return false;
+        };
+        defer self.alloc.free(summary);
+
+        // Build replacement = [user(PREFIX+summary+SUFFIX)] + prefix + kept.
+        var replacement = std.json.Array.init(self.alloc);
+        errdefer {
+            for (replacement.items) |*it| freeValue(self.alloc, it);
+            replacement.deinit();
+        }
+        const lead = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{ compaction.PREFIX, summary, compaction.SUFFIX });
+        defer self.alloc.free(lead);
+        var lead_item: std.json.ObjectMap = .empty;
+        errdefer lead_item.deinit(self.alloc);
+        try lead_item.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
+        try lead_item.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, lead) });
+        try replacement.append(.{ .object = lead_item });
+        for (prepared.prefix) |it| try replacement.append(try cloneValue(self.alloc, it));
+        for (prepared.kept) |it| try replacement.append(try cloneValue(self.alloc, it));
+
+        const after = try compaction.estimate(self.alloc, .{ .array = replacement });
+        if (after >= items_est) {
+            for (replacement.items) |*it| freeValue(self.alloc, it);
+            replacement.deinit();
+            try self.journal("compaction_failed", "{{\"reason\":\"no size reduction\"}}", .{});
+            return false;
+        }
+
+        // Concurrent human edit during the summary call: keep their version.
+        const sha_before = self.transcript_sha;
+        try self.refreshSha();
+        if (!std.mem.eql(u8, &sha_before, &self.transcript_sha)) {
+            for (replacement.items) |*it| freeValue(self.alloc, it);
+            replacement.deinit();
+            try self.journal("compaction_failed", "{{\"reason\":\"transcript changed during summary\"}}", .{});
+            return false;
+        }
+
+        try self.archiveTranscript();
+        const items_before = self.items.items.len;
+        for (self.items.items) |*it| freeValue(self.alloc, it);
+        self.items.deinit();
+        self.items = replacement;
+        self.edited_pending = true;
+        try self.save(false);
+        try self.addNote("[harness] the conversation was compacted into a summary ({d} -> {d} items); recent messages are intact.", .{ items_before, self.items.items.len });
+        try self.journal("compaction", "{{\"items_before\":{d},\"items_after\":{d},\"tokens_before\":{d},\"tokens_after\":{d},\"forced\":{}}}", .{ items_before, self.items.items.len, before, prompt_est + after, force });
+        return true;
+    }
+
+    /// One tool-less summary request sharing transport, retries and accounting.
+    /// Returns the trimmed summary text, or null on any failure.
+    fn summaryRequest(self: *Agent, summary_prompt: []const u8) !?[]const u8 {
+        var msgs = std.json.Array.init(self.alloc);
+        defer {
+            for (msgs.items) |*it| freeValue(self.alloc, it);
+            msgs.deinit();
+        }
+        var sys: std.json.ObjectMap = .empty;
+        errdefer sys.deinit(self.alloc);
+        try sys.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "system") });
+        try sys.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, compaction.SYSTEM) });
+        try msgs.append(.{ .object = sys });
+        var usr: std.json.ObjectMap = .empty;
+        errdefer usr.deinit(self.alloc);
+        try usr.put(self.alloc, try self.alloc.dupe(u8, "role"), .{ .string = try self.alloc.dupe(u8, "user") });
+        try usr.put(self.alloc, try self.alloc.dupe(u8, "content"), .{ .string = try self.alloc.dupe(u8, summary_prompt) });
+        try msgs.append(.{ .object = usr });
+
+        var body: std.json.ObjectMap = .empty;
+        defer body.deinit(self.alloc);
+        try body.put(self.alloc, try self.alloc.dupe(u8, "model"), .{ .string = try self.alloc.dupe(u8, self.cfg.model) });
+        try body.put(self.alloc, try self.alloc.dupe(u8, "messages"), .{ .array = msgs });
+        try body.put(self.alloc, try self.alloc.dupe(u8, "stream"), .{ .bool = true });
+        var opts: std.json.ObjectMap = .empty;
+        errdefer opts.deinit(self.alloc);
+        try opts.put(self.alloc, try self.alloc.dupe(u8, "include_usage"), .{ .bool = true });
+        try body.put(self.alloc, try self.alloc.dupe(u8, "stream_options"), .{ .object = opts });
+
+        const body_json = try std.json.Stringify.valueAlloc(self.alloc, std.json.Value{ .object = body }, .{});
+        defer self.alloc.free(body_json);
+        try self.traceRequest(body_json);
+        const reply = self.callWithRetries(body_json) catch return null;
+        switch (reply) {
+            .ok => |r| {
+                var resp = r;
+                defer zhhttp.freeReply(self.alloc, &resp);
+                try self.account(&resp);
+                try self.traceResponse(true, 200, null);
+                const text = resp.content orelse return null;
+                const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                if (trimmed.len == 0 or resp.tool_calls.len > 0) return null;
+                return try self.alloc.dupe(u8, trimmed);
+            },
+            .api_error => |e| {
+                defer self.alloc.free(e.body);
+                try self.traceResponse(false, e.status, e.body);
+                return null;
+            },
+            .failed => return null,
+        }
+    }
+
+    /// Archive the pre-compaction transcript to log/compaction-NNNN-<rand>.json.
+    fn archiveTranscript(self: *Agent) !void {
+        const tp = try std.fs.path.join(self.alloc, &.{ self.s.root, "transcript.json" });
+        defer self.alloc.free(tp);
+        const bytes = Io.Dir.cwd().readFileAlloc(self.io, tp, self.alloc, .unlimited) catch return;
+        defer self.alloc.free(bytes);
+        var rand_bytes: [4]u8 = undefined;
+        self.io.random(&rand_bytes);
+        const name = try std.fmt.allocPrint(self.alloc, "compaction-{d:0>4}-{x}.json", .{ self.turn, std.fmt.bytesToHex(rand_bytes, .lower) });
+        defer self.alloc.free(name);
+        const ap = try std.fs.path.join(self.alloc, &.{ self.s.root, "log", name });
+        defer self.alloc.free(ap);
+        try Io.Dir.cwd().writeFile(self.io, .{ .sub_path = ap, .data = bytes });
     }
 
     /// Case-insensitive substring search (std.ascii has no indexOfIgnoreCase in 0.17.1).

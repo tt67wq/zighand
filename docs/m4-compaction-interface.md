@@ -26,7 +26,9 @@ pub fn settings(io: std.Io, alloc: std.mem.Allocator, home: []const u8) Settings
 /// fixed 非 null 取 min(fixed, limit)，否则 limit。window 无效时返回 fixed。
 pub fn threshold(s: Settings, context_window: ?u64) ?u64;
 
-/// (chars+3)/4 估算；图片 part 按 4800 字符计。与 loop.estimateTokens 同口径。
+/// FreeHand chars() 口径：字符串计长度，图片 part 按 4800 字符计，对象跳过
+/// id/signature/encrypted_content/thought_signature 键，数字计 0。(chars+3)/4。
+/// 注意与 loop.estimateTokens（序列化 JSON 长度口径）不同：本模块照抄 compaction.py。
 pub fn estimate(alloc: std.mem.Allocator, items: Value) !u64;
 
 pub const Prepared = struct {

@@ -109,16 +109,14 @@ test "threshold: window-reserve, fixed min, no window" {
     try std.testing.expect(compaction.threshold(no_fixed, null) == null);
 }
 
-test "estimate: (chars+3)/4 over serialized items" {
+test "estimate: (chars+3)/4 over item characters" {
     const alloc = std.testing.allocator;
     var v = try items(alloc, "[{\"role\":\"user\",\"content\":\"abcd\"}]");
     defer freeValue(alloc, &v);
     const est = try compaction.estimate(alloc, v);
-    // serialized length is deterministic; just check it is >0 and ~len/4
-    try std.testing.expect(est > 0);
-    const text = try std.json.Stringify.valueAlloc(alloc, v, .{});
-    defer alloc.free(text);
-    try std.testing.expectEqual((text.len + 3) / 4, est);
+    // FreeHand chars(): strings count their length, keys/numbers count 0.
+    // "user" + "abcd" = 8 chars -> (8+3)/4 = 2.
+    try std.testing.expectEqual(@as(u64, 2), est);
 }
 
 test "prepare: no items returns null" {
@@ -147,19 +145,22 @@ test "prepare: cuts at a user boundary keeping recent tokens" {
     defer compaction.freePrepared(alloc, p);
     try std.testing.expect(p.cut > 0);
     try std.testing.expect(p.cut <= v.array.items.len);
-    // kept starts at a user message
-    try std.testing.expectEqualStrings("user", p.kept[0].object.get("role").?.string);
+    // kept starts at a valid cut: a user turn or an assistant group head
+    const role = p.kept[0].object.get("role").?.string;
+    try std.testing.expect(std.mem.eql(u8, role, "user") or std.mem.eql(u8, role, "assistant"));
     try std.testing.expectEqualStrings("", p.previous);
 }
 
 test "prepare: previous summary extracted from leading PREFIX item" {
     const alloc = std.testing.allocator;
     const lead = compaction.PREFIX ++ "old summary body" ++ compaction.SUFFIX;
-    const json = try std.fmt.allocPrint(alloc,
-        \\[{"role":"user","content":{f}},
-        \\ {"role":"user","content":"task two"},
-        \\ {"role":"assistant","content":"reply two"}]
-    , .{std.json.fmt(lead, .{})});
+    const lead_json = try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .string = lead }, .{});
+    defer alloc.free(lead_json);
+    const json = try std.mem.concat(alloc, u8, &.{
+        "[{\"role\":\"user\",\"content\":",
+        lead_json,
+        "},{\"role\":\"user\",\"content\":\"task two\"},{\"role\":\"assistant\",\"content\":\"reply two\"}]",
+    });
     defer alloc.free(json);
     var v = try items(alloc, json);
     defer freeValue(alloc, &v);
