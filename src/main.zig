@@ -1,71 +1,161 @@
+//! zighand headless CLI: run one task in a session directory until the model
+//! replies without a tool call. M1 (PLAN.md): one bash tool, editable
+//! transcript as the single source of truth, trace outside the session tree.
 const std = @import("std");
 const Io = std.Io;
 
 const zighand = @import("zighand");
+const agent_mod = zighand.agent;
+
+const usage_text =
+    \\zighand — minimal FreeHand-style agent loop (M1 headless)
+    \\
+    \\Usage: zighand [options] [task text...]
+    \\
+    \\Options:
+    \\  --home DIR        state home (default $ZIGHAND_HOME or ~/.zighand)
+    \\  --session ID      session id (default: s-<epoch seconds>)
+    \\  --model NAME      model name sent to the API (required)
+    \\  --api-base URL    OpenAI-compatible base URL, e.g. http://127.0.0.1:8080/v1 (required)
+    \\  --api-key-env VAR env var holding the API key (default OPENAI_API_KEY)
+    \\  --workdir DIR     cwd for bash (default: process cwd)
+    \\  --task-file PATH  read the task from a file instead of argv
+    \\  --max-turns N     loop budget (default 1000)
+    \\  --timeout S       default bash timeout seconds (default 120)
+    \\
+    \\With no task text and an existing session, the run resumes it.
+    \\
+;
 
 pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
-
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
-
-    // Accessing command line arguments:
+    const io = init.io;
+    const alloc = init.gpa;
+    const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_w: Io.File.Writer = .init(.stderr(), io, &stderr_buf);
+    const err = &stderr_w.interface;
+
+    var home: ?[]const u8 = null;
+    var session_id: ?[]const u8 = null;
+    var model: ?[]const u8 = null;
+    var api_base: ?[]const u8 = null;
+    var api_key_env: []const u8 = "OPENAI_API_KEY";
+    var workdir: ?[]const u8 = null;
+    var task_file: ?[]const u8 = null;
+    var max_turns: u32 = 1000;
+    var timeout_s: u32 = 120;
+    var task_words: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const next = struct {
+            fn take(argv: []const []const u8, at: *usize, flag: []const u8, w: *Io.Writer) ![]const u8 {
+                if (at.* + 1 >= argv.len) {
+                    try w.print("missing value for {s}\n", .{flag});
+                    try w.flush();
+                    return error.InvalidArguments;
+                }
+                at.* += 1;
+                return argv[at.*];
+            }
+        }.take;
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            try err.writeAll(usage_text);
+            try err.flush();
+            return;
+        } else if (std.mem.eql(u8, a, "--home")) {
+            home = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--session")) {
+            session_id = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--model")) {
+            model = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--api-base")) {
+            api_base = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--api-key-env")) {
+            api_key_env = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--workdir")) {
+            workdir = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--task-file")) {
+            task_file = try next(args, &i, a, err);
+        } else if (std.mem.eql(u8, a, "--max-turns")) {
+            max_turns = std.fmt.parseInt(u32, try next(args, &i, a, err), 10) catch return error.InvalidArguments;
+        } else if (std.mem.eql(u8, a, "--timeout")) {
+            timeout_s = std.fmt.parseInt(u32, try next(args, &i, a, err), 10) catch return error.InvalidArguments;
+        } else if (std.mem.startsWith(u8, a, "--")) {
+            try err.print("unknown option {s}\n", .{a});
+            try err.flush();
+            return error.InvalidArguments;
+        } else {
+            try task_words.append(arena, a);
+        }
     }
 
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
+    const model_name = model orelse {
+        try err.writeAll(usage_text);
+        try err.flush();
+        return error.InvalidArguments;
+    };
+    const base = api_base orelse {
+        try err.writeAll(usage_text);
+        try err.flush();
+        return error.InvalidArguments;
+    };
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
+    const home_dir = home orelse init.environ_map.get("ZIGHAND_HOME") orelse blk: {
+        const user_home = init.environ_map.get("HOME") orelse return error.NoHome;
+        break :blk try std.fs.path.join(arena, &.{ user_home, ".zighand" });
+    };
+    const id = session_id orelse try std.fmt.allocPrint(arena, "s-{d}", .{Io.Clock.real.now(io).toSeconds()});
+    const cwd = workdir orelse try std.process.currentPathAlloc(io, arena);
 
-    try zighand.printAnotherMessage(stdout_writer);
+    const task: ?[]const u8 = if (task_file) |tf|
+        try Io.Dir.cwd().readFileAlloc(io, tf, arena, .limited(1 << 20))
+    else if (task_words.items.len > 0)
+        try std.mem.join(arena, " ", task_words.items)
+    else
+        null;
 
-    try stdout_writer.flush(); // Don't forget to flush!
+    const cfg: agent_mod.Config = .{
+        .model = model_name,
+        .api_base = std.mem.trimEnd(u8, base, "/"),
+        .api_key_env = api_key_env,
+        .workdir = cwd,
+        .bash_timeout_s = timeout_s,
+        .max_turns = max_turns,
+    };
+
+    var ag = try agent_mod.Agent.start(io, alloc, home_dir, id, cfg, init.environ_map);
+    defer ag.deinit();
+    if (task) |t| try ag.seedTask(t);
+
+    try err.print("session {s} | model {s} | api {s}\n", .{ ag.s.root, cfg.model, cfg.api_base });
+    try err.flush();
+
+    const outcome = try ag.run();
+
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_w: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_w.interface;
+    try out.print("{s}\n", .{outcome.summary});
+    try out.flush();
+    alloc.free(outcome.summary);
+
+    try err.print("[{s}] turn {d} | in {d} out {d} | ${d:.4}\n", .{ @tagName(outcome.status), ag.turn, ag.input_tokens, ag.output_tokens, ag.cost_usd });
+    try err.flush();
+
+    switch (outcome.status) {
+        .done => {},
+        else => return error.RunFailed,
+    }
 }
 
 test "simple test" {
     const gpa = std.testing.allocator;
     var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
+    defer list.deinit(gpa);
     try list.append(gpa, 42);
     try std.testing.expectEqual(@as(i32, 42), list.pop());
-}
-
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
-
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try command `zig build test --fuzz -Doptimize=ReleaseFast` to see if it manages to fail this test case!
-
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
-    };
 }
